@@ -83,6 +83,9 @@ class PsnLoginActivity: AppCompatActivity()
 		thread {
 			val accountId = try { fetchAccountId(code) } catch(e: Exception) { null }
 			runOnUiThread {
+				// The user may have left the page while the token was being fetched.
+				if(isFinishing || isDestroyed)
+					return@runOnUiThread
 				if(accountId == null)
 					fail()
 				else

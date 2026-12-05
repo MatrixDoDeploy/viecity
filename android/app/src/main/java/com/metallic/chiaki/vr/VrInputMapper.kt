@@ -107,6 +107,12 @@ data class VrTuning(
  */
 class VrInputMapper(val tuning: VrTuning = VrTuning())
 {
+	companion object
+	{
+		/** Holding the menu button longer than this shows the help instead of pressing Options. */
+		private const val HELP_HOLD_NS = 350_000_000L
+	}
+
 	var onRecenter: (() -> Unit)? = null
 	var onNotice: ((String) -> Unit)? = null
 	/** Show the help panel while the menu button is held. */
@@ -151,13 +157,15 @@ class VrInputMapper(val tuning: VrTuning = VrTuning())
 			menuDownNs = nowNs
 		}
 		// A short press is Options, only holding brings up the help.
-		val help = menu && nowNs - menuDownNs > 350_000_000L
+		val help = menu && nowNs - menuDownNs > HELP_HOLD_NS
 		if(help != helpHeld)
 		{
 			helpHeld = help
 			onHelp?.invoke(help)
 		}
-		if(!menu && menuWasDown && !menuUsedAsModifier)
+		// Only a short press is Options. Holding the button just to read the help
+		// must not open the pause menu in the game when it is let go.
+		if(!menu && menuWasDown && !menuUsedAsModifier && nowNs - menuDownNs <= HELP_HOLD_NS)
 			optionsUntilNs = nowNs + 120_000_000L
 		menuWasDown = menu
 		if(nowNs < optionsUntilNs)

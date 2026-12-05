@@ -20,6 +20,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -125,6 +126,10 @@ struct App {
 };
 
 App *g_app = nullptr;
+// Guards g_app. The setters below are called from the main thread, the XR thread and the
+// stream session thread (rumble), while nativeStop deletes the App on the main thread.
+// Without the lock a late rumble event could write into freed memory.
+std::mutex g_appLock;
 
 bool check(XrResult r, const char *what)
 {
@@ -621,7 +626,15 @@ void threadMain(App *appPtr)
 
 	bool ok = initEgl(app) && initXr(app, env);
 	if(ok)
+	{
 		env->CallVoidMethod(app.activity, app.onSurface, app.videoSurface);
+		// A pending Java exception would abort the process at the next JNI call.
+		if(env->ExceptionCheck())
+		{
+			env->ExceptionDescribe();
+			env->ExceptionClear();
+		}
+	}
 	else
 		LOGE("Starting the XR layer failed");
 
@@ -810,6 +823,7 @@ static void takeImage(JNIEnv *env, jobject buffer, jint w, jint h, std::vector<u
 
 JNIEXPORT void JNICALL Java_com_metallic_chiaki_vr_XrBridge_nativeShowHint(JNIEnv *, jobject, jboolean visible)
 {
+	std::lock_guard<std::mutex> lock(g_appLock);
 	if(g_app)
 		g_app->hintVisible = visible;
 }
@@ -817,6 +831,7 @@ JNIEXPORT void JNICALL Java_com_metallic_chiaki_vr_XrBridge_nativeShowHint(JNIEn
 JNIEXPORT void JNICALL Java_com_metallic_chiaki_vr_XrBridge_nativeStart(JNIEnv *env, jobject, jobject activity,
 	jobject environment, jint envWidth, jint envHeight, jobject hint, jint hintWidth, jint hintHeight)
 {
+	std::lock_guard<std::mutex> lock(g_appLock);
 	if(g_app)
 		return;
 	App *app = new App();
@@ -835,19 +850,26 @@ JNIEXPORT void JNICALL Java_com_metallic_chiaki_vr_XrBridge_nativeStart(JNIEnv *
 
 JNIEXPORT void JNICALL Java_com_metallic_chiaki_vr_XrBridge_nativeStop(JNIEnv *env, jobject)
 {
-	App *app = g_app;
+	App *app;
+	{
+		// Unpublish first, so no setter can reach the App any more. The lock is not held
+		// while joining, because the XR thread itself calls setters until it ends.
+		std::lock_guard<std::mutex> lock(g_appLock);
+		app = g_app;
+		g_app = nullptr;
+	}
 	if(!app)
 		return;
 	app->stopRequested = true;
 	if(app->thread.joinable())
 		app->thread.join();
 	env->DeleteGlobalRef(app->activity);
-	g_app = nullptr;
 	delete app;
 }
 
 JNIEXPORT void JNICALL Java_com_metallic_chiaki_vr_XrBridge_nativeHaptic(JNIEnv *, jobject, jint hand, jfloat amplitude, jint durationMs)
 {
+	std::lock_guard<std::mutex> lock(g_appLock);
 	App *app = g_app;
 	if(!app || hand < 0 || hand > 1)
 		return;
@@ -858,12 +880,14 @@ JNIEXPORT void JNICALL Java_com_metallic_chiaki_vr_XrBridge_nativeHaptic(JNIEnv 
 
 JNIEXPORT void JNICALL Java_com_metallic_chiaki_vr_XrBridge_nativeRecenter(JNIEnv *, jobject)
 {
+	std::lock_guard<std::mutex> lock(g_appLock);
 	if(g_app)
 		g_app->recenterRequested = true;
 }
 
 JNIEXPORT void JNICALL Java_com_metallic_chiaki_vr_XrBridge_nativeSetFollow(JNIEnv *, jobject, jboolean follow, jfloat tau)
 {
+	std::lock_guard<std::mutex> lock(g_appLock);
 	if(!g_app)
 		return;
 	g_app->screen.follow = follow;
@@ -874,12 +898,14 @@ JNIEXPORT void JNICALL Java_com_metallic_chiaki_vr_XrBridge_nativeSetFollow(JNIE
 
 JNIEXPORT void JNICALL Java_com_metallic_chiaki_vr_XrBridge_nativeSetAmbient(JNIEnv *, jobject, jfloat ambient)
 {
+	std::lock_guard<std::mutex> lock(g_appLock);
 	if(g_app)
 		g_app->screen.ambient = ambient;
 }
 
 JNIEXPORT void JNICALL Java_com_metallic_chiaki_vr_XrBridge_nativeSetScreen(JNIEnv *, jobject, jfloat radius, jfloat angle, jfloat height)
 {
+	std::lock_guard<std::mutex> lock(g_appLock);
 	if(!g_app)
 		return;
 	g_app->screen.radius = radius;

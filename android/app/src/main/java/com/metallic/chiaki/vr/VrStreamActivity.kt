@@ -49,6 +49,8 @@ class VrStreamActivity : Activity()
 	{
 		const val EXTRA_CONNECT_INFO = "connect_info"
 		private const val TAG = "VieCityVR"
+		/** Held by the adb shell, not grantable to normal apps. */
+		private const val TUNE_PERMISSION = "android.permission.DUMP"
 	}
 
 	private val mainHandler = Handler(Looper.getMainLooper())
@@ -102,7 +104,8 @@ class VrStreamActivity : Activity()
 		}
 	}
 	private var screenRadius = 2.0f
-	private var screenAngle = 2.2f
+	@Volatile private var screenAngle = 2.2f
+	@Volatile private var screenAngleDirty = false
 	private var screenHeight = 0f
 	private var followTau = 0.18f
 	private val settings by lazy { getSharedPreferences("viecity_vr", Context.MODE_PRIVATE) }
@@ -133,7 +136,8 @@ class VrStreamActivity : Activity()
 			// Screen size as an arc, between a small TV and almost the whole field of view.
 			screenAngle = (screenAngle * (1f + delta * 0.6f)).coerceIn(1.0f, 2.9f)
 			XrBridge.nativeSetScreen(screenRadius, screenAngle, screenHeight)
-			settings.edit().putFloat("screen_angle", screenAngle).apply()
+			// Called every frame while the stick is held, so only remember it here and save once on leaving.
+			screenAngleDirty = true
 		}
 		mapper.onNotice = { text ->
 			Log.i(TAG, text)
@@ -165,7 +169,10 @@ class VrStreamActivity : Activity()
 		mapper.onHelp = { visible -> XrBridge.nativeShowHint(visible) }
 		mainHandler.postDelayed({ if(xrStarted && !mapper.helpHeld) XrBridge.nativeShowHint(false) }, 9000)
 		XrBridge.nativeSetScreen(screenRadius, screenAngle, screenHeight)
-		ContextCompat.registerReceiver(this, tuneReceiver, IntentFilter("com.talentsache.viecity.TUNE"), ContextCompat.RECEIVER_EXPORTED)
+		// Only adb (the shell user holds DUMP) may send tuning values. Without the permission
+		// any other app on the headset could press buttons on the console during the stream.
+		ContextCompat.registerReceiver(this, tuneReceiver, IntentFilter("com.talentsache.viecity.TUNE"),
+			TUNE_PERMISSION, null, ContextCompat.RECEIVER_EXPORTED)
 	}
 
 	override fun onDestroy()
@@ -180,6 +187,8 @@ class VrStreamActivity : Activity()
 			unregisterReceiver(tuneReceiver)
 			XrBridge.nativeStop()
 		}
+		if(screenAngleDirty)
+			settings.edit().putFloat("screen_angle", screenAngle).apply()
 		closing?.stop()
 		closing?.dispose()
 		super.onDestroy()
