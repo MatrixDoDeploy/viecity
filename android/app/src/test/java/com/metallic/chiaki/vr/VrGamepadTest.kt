@@ -80,6 +80,36 @@ class VrGamepadTest
 	}
 
 	@Test
+	fun createTap_sendsCreate()
+	{
+		val pad = VrGamepad()
+		pad.key(KeyEvent.KEYCODE_BUTTON_SELECT, true, 1000 * ms)
+		assertEquals(0U, pad.state(1050 * ms).buttons)
+		pad.key(KeyEvent.KEYCODE_BUTTON_SELECT, false, 1100 * ms)
+		assertEquals(ControllerState.BUTTON_SHARE, pad.state(1150 * ms).buttons)
+	}
+
+	@Test
+	fun createHeld_isTheVrModifier()
+	{
+		val pad = VrGamepad()
+		var menus = 0
+		var firstPerson = 0
+		pad.onOpenMenu = { menus++ }
+		pad.onFirstPerson = { firstPerson++ }
+		pad.key(KeyEvent.KEYCODE_BUTTON_SELECT, true, 1000 * ms)
+		pad.key(KeyEvent.KEYCODE_BUTTON_Y, true, 1050 * ms)
+		pad.key(KeyEvent.KEYCODE_BUTTON_Y, false, 1080 * ms)
+		pad.key(KeyEvent.KEYCODE_BUTTON_A, true, 1100 * ms)
+		pad.key(KeyEvent.KEYCODE_BUTTON_START, true, 1120 * ms)
+		assertEquals(1, menus)
+		assertEquals(1, firstPerson)
+		assertEquals(ControllerState.BUTTON_TOUCHPAD, pad.state(1130 * ms).buttons)
+		pad.key(KeyEvent.KEYCODE_BUTTON_SELECT, false, 1200 * ms)
+		assertEquals(0U, pad.state(1400 * ms).buttons and ControllerState.BUTTON_SHARE)
+	}
+
+	@Test
 	fun modal_navigatesAndKeepsConsoleNeutral()
 	{
 		val pad = VrGamepad()

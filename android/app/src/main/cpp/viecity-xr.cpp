@@ -57,7 +57,9 @@ const int kDefaultVideoWidth = 1920;
 const int kDefaultVideoHeight = 1080;
 
 // Surroundings around the screen
-enum { ENV_DARK = 0, ENV_SKYLINE = 1, ENV_ROOM = 2 };
+// GLOW shows the game itself again, enlarged and dimmed behind the screen, so its colours
+// fill the view instead of black.
+enum { ENV_DARK = 0, ENV_SKYLINE = 1, ENV_ROOM = 2, ENV_GLOW = 3 };
 
 // Where the overlay panel (help, menu, messages) hangs, relative to the screen
 enum { OVERLAY_BELOW = 0, OVERLAY_CENTER = 1 };
@@ -120,6 +122,7 @@ struct App {
 	bool sessionRunning = false;
 	bool hasImageLayout = false, hasLayerSettings = false, hasColorScale = false, hasEquirect = false;
 	bool hasPassthrough = false;
+	bool glowFailed = false;
 
 	// Surroundings: a panorama image (2:1), uploaded once and only displayed afterwards
 	std::vector<uint8_t> envPixels;
@@ -999,6 +1002,27 @@ void threadMain(App *appPtr)
 			? (const XrCompositionLayerBaseHeader *)&flatScreen
 			: (const XrCompositionLayerBaseHeader *)&cylinder;
 
+		// Game glow: the same video on a much larger cylinder behind the screen, darkened.
+		XrCompositionLayerImageLayoutFB glowLayout = {XR_TYPE_COMPOSITION_LAYER_IMAGE_LAYOUT_FB};
+		glowLayout.flags = XR_COMPOSITION_LAYER_IMAGE_LAYOUT_VERTICAL_FLIP_BIT_FB;
+		XrCompositionLayerColorScaleBiasKHR glowDim = {XR_TYPE_COMPOSITION_LAYER_COLOR_SCALE_BIAS_KHR};
+		glowDim.colorScale = {ambient, ambient, ambient, 1.0f};
+		glowDim.next = app.hasImageLayout ? &glowLayout : nullptr;
+		XrCompositionLayerCylinderKHR glow = {XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR};
+		glow.next = &glowDim;
+		glow.space = app.localSpace;
+		glow.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+		glow.subImage = cylinder.subImage;
+		glow.pose.orientation = cylinder.pose.orientation;
+		glow.pose.position = {app.screen.pos[0], app.screen.pos[1] + app.screen.height.load(), app.screen.pos[2]};
+		glow.radius = distance + 1.2f;
+		{
+			float wide = viewAngle * 2.2f;
+			glow.centralAngle = wide > 5.6f ? 5.6f : wide;
+		}
+		glow.aspectRatio = aspect;
+		bool withGlow = environment == ENV_GLOW && app.hasColorScale && !app.glowFailed && ambient > 0.005f;
+
 		// Real room behind everything, seen through the cameras.
 		XrCompositionLayerPassthroughFB room = {XR_TYPE_COMPOSITION_LAYER_PASSTHROUGH_FB};
 		room.flags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
@@ -1047,6 +1071,8 @@ void threadMain(App *appPtr)
 			layers[layerCount++] = (const XrCompositionLayerBaseHeader *)&room;
 		else if(withSurround)
 			layers[layerCount++] = (const XrCompositionLayerBaseHeader *)&surround;
+		else if(withGlow)
+			layers[layerCount++] = (const XrCompositionLayerBaseHeader *)&glow;
 		layers[layerCount++] = screenLayer;
 		if(app.overlaySwapchain != XR_NULL_HANDLE && app.overlayVisible)
 			layers[layerCount++] = (const XrCompositionLayerBaseHeader *)&overlay;
@@ -1056,7 +1082,7 @@ void threadMain(App *appPtr)
 		end.layerCount = frameState.shouldRender ? layerCount : 0;
 		end.layers = layers;
 		XrResult endResult = xrEndFrame(app.session, &end);
-		if(XR_FAILED(endResult) && (withSurround || withRoom))
+		if(XR_FAILED(endResult) && (withSurround || withRoom || withGlow))
 		{
 			// The headset rejects one of the optional layers. Without a valid frame the system only shows
 			// its loading circle, so turn the surroundings off and continue with the plain screen.
@@ -1071,6 +1097,8 @@ void threadMain(App *appPtr)
 				destroyPassthrough(app);
 				app.hasPassthrough = false;
 			}
+			if(withGlow)
+				app.glowFailed = true;
 			const XrCompositionLayerBaseHeader *plain[] = {screenLayer};
 			end.layerCount = frameState.shouldRender ? 1 : 0;
 			end.layers = plain;
@@ -1238,13 +1266,13 @@ JNIEXPORT void JNICALL Java_com_metallic_chiaki_vr_XrBridge_nativeSetFollow(JNIE
 	g_app->recenterRequested = true;
 }
 
-/** mode: 0 dark, 1 skyline, 2 real room. brightness: how bright the skyline or the room is, 0 to 1. */
+/** mode: 0 dark, 1 skyline, 2 real room, 3 game glow. brightness: how bright the skyline or the room is, 0 to 1. */
 JNIEXPORT void JNICALL Java_com_metallic_chiaki_vr_XrBridge_nativeSetEnvironment(JNIEnv *, jobject, jint mode, jfloat brightness)
 {
 	std::lock_guard<std::mutex> lock(g_appLock);
 	if(!g_app)
 		return;
-	g_app->screen.environment = (mode >= ENV_DARK && mode <= ENV_ROOM) ? (int)mode : ENV_DARK;
+	g_app->screen.environment = (mode >= ENV_DARK && mode <= ENV_GLOW) ? (int)mode : ENV_DARK;
 	g_app->screen.ambient = brightness < 0.0f ? 0.0f : (brightness > 1.0f ? 1.0f : brightness);
 }
 

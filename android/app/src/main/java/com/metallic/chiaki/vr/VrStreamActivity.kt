@@ -584,8 +584,15 @@ class VrStreamActivity : Activity()
 		source and InputDevice.SOURCE_GAMEPAD == InputDevice.SOURCE_GAMEPAD ||
 		source and InputDevice.SOURCE_JOYSTICK == InputDevice.SOURCE_JOYSTICK
 
+	private var keyLogBudget = 60
+
 	override fun dispatchKeyEvent(event: KeyEvent): Boolean
 	{
+		if(keyLogBudget > 0 && event.repeatCount == 0)
+		{
+			keyLogBudget--
+			Log.i(TAG, "Key ${KeyEvent.keyCodeToString(event.keyCode)} ${if(event.action == KeyEvent.ACTION_DOWN) "down" else "up"} source=0x${Integer.toHexString(event.source)} device=${event.device?.name}")
+		}
 		if(isGamepad(event.source) && (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP))
 		{
 			if(event.action == KeyEvent.ACTION_DOWN && event.repeatCount > 0)

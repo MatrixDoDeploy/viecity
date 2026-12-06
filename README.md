@@ -57,7 +57,7 @@ It is tuned for **Grand Theft Auto VI** (GTA VI, GTA 6), and it works with every
 - 🆘 **Help where you need it.** Hold the left menu button and a panel under the screen shows every combo.
 - ⚙️ **Settings inside the headset.** Menu + Y opens a panel for screen size, distance, head camera, surroundings, rumble and picture quality. Everything is kept for the next session, no cable needed.
 - 🌌 **Styles in one step.** *Full immersion* (wide screen close to your eyes, following your head), *Cinema*, *Driving* and *In your room*.
-- 🛋️ **Three surroundings.** A dark room, a sunset skyline or your real room through the Quest cameras.
+- 🛋️ **Four surroundings.** The game's own colours glowing around the screen, a dark room, a sunset skyline or your real room through the Quest cameras.
 - 🔍 **1440p on the Quest 3.** A sharper picture from the PS5. If your console does not take it, the app steps back to 1080p by itself.
 - 📶 **Reconnects by itself.** If the Wi-Fi drops, the app tries again a few times and tells you what is going on, right in front of you.
 - 🇧🇷 **English and Portuguese.** In the app and in the headset.
@@ -124,16 +124,18 @@ If the PS5 asks for its login PIN, a PIN panel opens in the headset: up and down
 
 Pair the DualSense with the Quest instead of the PS5: hold **PS + Create** until the light blinks, then pair it in the Quest under **Settings → Devices → Bluetooth**. The app sends its buttons to the console together with the head camera, so the PS5 sees one single controller and never asks for a second account. To use the DualSense on the PS5 again later, connect it to the console with a USB cable once.
 
+The Quest keeps the PS button for its own menu, so **Create** is the VR modifier:
+
 | DualSense | Does |
 |---|---|
-| PS, short press | PS button |
-| PS, hold | Help panel |
-| PS + △ | ⚙️ VR settings |
-| PS + ✕ | 🥽 First-person button sequence |
-| PS + ○ | Put the screen back in front of you |
-| PS + □ | Switch the head camera |
-| PS + Create | Touchpad button |
-| PS + R1 / L1 | Screen larger / smaller |
+| Create, short press | Create |
+| Create, hold | Help panel |
+| Create + △ | ⚙️ VR settings |
+| Create + ✕ | 🥽 First-person button sequence |
+| Create + ○ | Put the screen back in front of you |
+| Create + □ | Switch the head camera |
+| Create + Options | Touchpad button |
+| Create + R1 / L1 | Screen larger / smaller |
 
 ## 👀 Head camera modes
 

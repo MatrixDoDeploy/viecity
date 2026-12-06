@@ -8,7 +8,7 @@ import com.metallic.chiaki.lib.ConnectVideoProfile
 import kotlin.math.roundToInt
 
 /** What is around the screen. The number is what viecity-xr.cpp expects. */
-enum class VrEnvironment(val native: Int) { DARK(0), SKYLINE(1), ROOM(2) }
+enum class VrEnvironment(val native: Int) { DARK(0), GLOW(3), SKYLINE(1), ROOM(2) }
 
 /** Stream resolution chosen inside the headset. AUTO keeps what the app settings say. */
 enum class VrQuality(val width: Int, val height: Int, val bitrate: Int)
@@ -31,7 +31,7 @@ enum class VrQuality(val width: Int, val height: Int, val bitrate: Int)
 enum class VrLanguage { AUTO, PORTUGUESE, ENGLISH }
 
 /** Ready-made combinations, so nobody has to tune ten values to feel inside the game. */
-enum class VrPreset { IMMERSIVE, CINEMA, DRIVING, ROOM }
+enum class VrPreset { IMMERSIVE, FULL, CINEMA, DRIVING, ROOM }
 
 /**
  * Everything the player can change inside the headset. Kept between sessions.
@@ -56,9 +56,10 @@ data class VrSettings(
 	var screenHeight: Float = 0f,
 	/** 0 flat, 1 bent all around the head. A gentle curve keeps the edges from bending away. */
 	var screenCurve: Float = 0.45f,
-	var environment: VrEnvironment = VrEnvironment.DARK,
-	/** Brightness of the sunset, or how much of the real room shows, 0 to 1. */
-	var environmentBrightness: Float = 0.35f,
+	/** The game's own colours, enlarged and dimmed around the screen, instead of black. */
+	var environment: VrEnvironment = VrEnvironment.GLOW,
+	/** Brightness of the glow or the sunset, or how much of the real room shows, 0 to 1. */
+	var environmentBrightness: Float = 0.3f,
 	/** Rumble strength, 0 = off, 1 = as the console sends it. */
 	var rumble: Float = 1.2f,
 	var quality: VrQuality = VrQuality.AUTO,
@@ -90,7 +91,14 @@ data class VrSettings(
 			{
 				screenAngle = 1.66f; screenRadius = 2.0f; screenHeight = 0f; screenCurve = 0.45f
 				headMode = HeadMode.FOLLOW; followTau = 0.14f
-				environment = VrEnvironment.DARK
+				environment = VrEnvironment.GLOW; environmentBrightness = 0.3f
+				rumble = 1.2f
+			}
+			VrPreset.FULL ->
+			{
+				screenAngle = 2.3f; screenRadius = 1.9f; screenHeight = 0f; screenCurve = 0.7f
+				headMode = HeadMode.FOLLOW; followTau = 0.14f
+				environment = VrEnvironment.GLOW; environmentBrightness = 0.3f
 				rumble = 1.2f
 			}
 			VrPreset.CINEMA ->
@@ -104,7 +112,7 @@ data class VrSettings(
 			{
 				screenAngle = 1.57f; screenRadius = 2.0f; screenHeight = 0f; screenCurve = 0.45f
 				headMode = HeadMode.PEEK; followTau = 0.18f
-				environment = VrEnvironment.DARK
+				environment = VrEnvironment.GLOW; environmentBrightness = 0.3f
 				rumble = 1.2f
 			}
 			VrPreset.ROOM ->
@@ -148,7 +156,7 @@ data class VrSettings(
 object VrSettingsStore
 {
 	/** 2: the screen got a curve setting and smaller defaults, older screen sizes are reset. */
-	private const val VERSION = 2
+	private const val VERSION = 3
 
 	fun load(prefs: SharedPreferences): VrSettings
 	{
@@ -173,6 +181,8 @@ object VrSettingsStore
 		s.screenRadius = prefs.getFloat("screen_radius", s.screenRadius)
 		s.screenHeight = prefs.getFloat("screen_height", s.screenHeight)
 		s.screenCurve = prefs.getFloat("screen_curve", s.screenCurve)
+		if(version < 3 && s.environment == VrEnvironment.DARK)
+			s.environment = VrEnvironment.GLOW
 		if(version < 2)
 		{
 			// Version 1 drew the screen far too wide and bent around the head.

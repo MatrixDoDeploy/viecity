@@ -11,15 +11,16 @@ import kotlin.math.abs
  * together with the head camera from the headset, so the PS5 still sees one single controller
  * and does not ask for a second account.
  *
- * The PS button doubles as the VR modifier, like the left menu button on the Touch controllers:
- *  PS tap                -> PS button on the console
- *  PS held               -> help panel
- *  PS + Triangle         -> VR settings
- *  PS + Cross            -> first person button sequence
- *  PS + Circle           -> recenter the screen
- *  PS + Square           -> head camera mode
- *  PS + Create           -> touchpad button
- *  PS + R1 / L1          -> screen larger / smaller
+ * Create (and PS, where the headset lets it through; the Quest keeps PS for its own menu)
+ * doubles as the VR modifier, like the left menu button on the Touch controllers:
+ *  tap                   -> Create (or PS) on the console
+ *  held                  -> help panel
+ *  + Triangle            -> VR settings
+ *  + Cross               -> first person button sequence
+ *  + Circle              -> recenter the screen
+ *  + Square              -> head camera mode
+ *  + Options             -> touchpad button (Create + Create for PS)
+ *  + R1 / L1             -> screen larger / smaller
  *
  * While a panel is open the console gets a neutral controller and the gamepad navigates the panel:
  * D-pad or left stick moves, Cross confirms, Circle, Triangle, Options or PS go back.
@@ -61,10 +62,12 @@ class VrGamepad(var swapCrossMoon: Boolean = false)
 
 	private val keys = ControllerState()
 	private val motion = ControllerState()
-	private var psHeld = false
-	private var psUsedAsModifier = false
-	private var psDownNs = 0L
-	private var psPulseUntilNs = 0L
+	/** The modifier button being held (BUTTON_PS or BUTTON_SHARE), or 0. */
+	private var modifier = 0U
+	private var modifierUsed = false
+	private var modifierDownNs = 0L
+	private var pulseButton = 0U
+	private var pulseUntilNs = 0L
 	private var touchpadPulseUntilNs = 0L
 	private var suppressUntilRelease = false
 	private var stickNav: Nav? = null
@@ -80,9 +83,20 @@ class VrGamepad(var swapCrossMoon: Boolean = false)
 			return false
 		active = true
 
-		if(button == ControllerState.BUTTON_PS)
+		if(button == ControllerState.BUTTON_PS || button == ControllerState.BUTTON_SHARE)
 		{
-			handlePs(down, nowNs)
+			if(modifier != 0U && modifier != button && down)
+			{
+				// PS + Create: touchpad
+				modifierUsed = true
+				touchpadPulseUntilNs = nowNs + TOUCHPAD_PULSE_NS
+				return true
+			}
+			if(modifier == 0U || modifier == button)
+			{
+				handleModifier(button, down, nowNs)
+				return true
+			}
 			return true
 		}
 
@@ -99,9 +113,9 @@ class VrGamepad(var swapCrossMoon: Boolean = false)
 			return true
 		}
 
-		if(psHeld && down && button != null && combo(button, nowNs))
+		if(modifier != 0U && down && button != null && combo(button, nowNs))
 		{
-			psUsedAsModifier = true
+			modifierUsed = true
 			// The combo button itself does not reach the console.
 			return true
 		}
@@ -155,35 +169,38 @@ class VrGamepad(var swapCrossMoon: Boolean = false)
 				return ControllerState()
 			suppressUntilRelease = false
 		}
-		if(nowNs < psPulseUntilNs)
-			state.buttons = state.buttons or ControllerState.BUTTON_PS
+		if(nowNs < pulseUntilNs)
+			state.buttons = state.buttons or pulseButton
 		if(nowNs < touchpadPulseUntilNs)
 			state.buttons = state.buttons or ControllerState.BUTTON_TOUCHPAD
 		return state
 	}
 
-	private fun handlePs(down: Boolean, nowNs: Long)
+	private fun handleModifier(button: UInt, down: Boolean, nowNs: Long)
 	{
 		if(down)
 		{
-			if(psHeld)
+			if(modifier == button)
 				return  // key repeat
-			psHeld = true
-			psUsedAsModifier = false
-			psDownNs = nowNs
+			modifier = button
+			modifierUsed = false
+			modifierDownNs = nowNs
 			if(modal)
 			{
-				psUsedAsModifier = true
+				modifierUsed = true
 				onNav?.invoke(Nav.BACK)
 			}
 			onPsHeld?.invoke(true)
 			return
 		}
-		psHeld = false
+		modifier = 0U
 		onPsHeld?.invoke(false)
-		// A short tap that was not part of a combo is the PS button for the console.
-		if(!psUsedAsModifier && !modal && nowNs - psDownNs <= PS_TAP_NS)
-			psPulseUntilNs = nowNs + PS_PULSE_NS
+		// A short tap that was not part of a combo is the button itself for the console.
+		if(!modifierUsed && !modal && nowNs - modifierDownNs <= PS_TAP_NS)
+		{
+			pulseButton = button
+			pulseUntilNs = nowNs + PS_PULSE_NS
+		}
 	}
 
 	private fun combo(button: UInt, nowNs: Long): Boolean
@@ -194,7 +211,7 @@ class VrGamepad(var swapCrossMoon: Boolean = false)
 			ControllerState.BUTTON_CROSS -> onFirstPerson?.invoke()
 			ControllerState.BUTTON_MOON -> onRecenter?.invoke()
 			ControllerState.BUTTON_BOX -> onHeadMode?.invoke()
-			ControllerState.BUTTON_SHARE -> touchpadPulseUntilNs = nowNs + TOUCHPAD_PULSE_NS
+			ControllerState.BUTTON_OPTIONS -> touchpadPulseUntilNs = nowNs + TOUCHPAD_PULSE_NS
 			ControllerState.BUTTON_R1 -> onZoom?.invoke(1)
 			ControllerState.BUTTON_L1 -> onZoom?.invoke(-1)
 			else -> return false

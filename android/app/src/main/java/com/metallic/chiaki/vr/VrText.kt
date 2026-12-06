@@ -37,8 +37,8 @@ class VrText private constructor(val portuguese: Boolean)
 		t("Gatilho esquerdo", "Left trigger") to t("Sair do stream", "Leave the stream")
 	)
 
-	val helpGamepad get() = t("DualSense: PS + △ ajustes · PS + ✕ 1ª pessoa · PS + ○ centralizar · PS + □ câmera · PS + Create touchpad",
-		"DualSense: PS + △ settings · PS + ✕ first person · PS + ○ recenter · PS + □ head camera · PS + Create touchpad")
+	val helpGamepad get() = t("DualSense, segure Create: + △ ajustes · + ✕ 1ª pessoa · + ○ centralizar · + □ câmera · + Options touchpad",
+		"DualSense, hold Create: + △ settings · + ✕ first person · + ○ recenter · + □ head camera · + Options touchpad")
 
 	// Menu
 	val menuTitle get() = t("Ajustes de VR", "VR settings")
@@ -49,6 +49,7 @@ class VrText private constructor(val portuguese: Boolean)
 	fun preset(p: VrPreset) = when(p)
 	{
 		VrPreset.IMMERSIVE -> t("Imersão total", "Full immersion")
+		VrPreset.FULL -> t("Tela cheia", "Fill the view")
 		VrPreset.CINEMA -> t("Cinema", "Cinema")
 		VrPreset.DRIVING -> t("Dirigir", "Driving")
 		VrPreset.ROOM -> t("No seu quarto", "In your room")
@@ -78,6 +79,7 @@ class VrText private constructor(val portuguese: Boolean)
 	fun environment(e: VrEnvironment) = when(e)
 	{
 		VrEnvironment.DARK -> t("Escuro", "Dark")
+		VrEnvironment.GLOW -> t("Reflexo do jogo", "Game glow")
 		VrEnvironment.SKYLINE -> t("Pôr do sol", "Sunset")
 		VrEnvironment.ROOM -> t("Seu quarto", "Your room")
 	}
