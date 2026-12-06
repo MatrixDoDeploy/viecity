@@ -77,6 +77,7 @@ class VrStreamActivity : Activity()
 	private val mapper = VrInputMapper()
 	/** DualSense or other Bluetooth gamepad paired with the Quest. */
 	private val gamepad = VrGamepad()
+	private val dualSenseUsb by lazy { VrDualSenseUsb(this, gamepad) }
 	@Volatile private var gamepadDeviceId = -1
 	private val showGamepadHelp = Runnable { helpHeld = true; refreshOverlay() }
 	private lateinit var overlay: VrOverlay
@@ -240,6 +241,16 @@ class VrStreamActivity : Activity()
 		ContextCompat.registerReceiver(this, tuneReceiver, IntentFilter("com.talentsache.viecity.TUNE"),
 			TUNE_PERMISSION, null, ContextCompat.RECEIVER_EXPORTED)
 
+		// Present a DualSense to the console: it then sends haptics and adaptive trigger effects.
+		DualSenseMode.setEnabled(true)
+		dualSenseUsb.onConnectedChanged = { connected ->
+			// A short buzz in the controller says the cable mode took over.
+			if(connected)
+				gamepadRumble(0.5f, 150)
+			refreshOverlay()
+		}
+		dualSenseUsb.start()
+
 		startSession()
 	}
 
@@ -247,6 +258,8 @@ class VrStreamActivity : Activity()
 	{
 		leaving = true
 		mainHandler.removeCallbacksAndMessages(null)
+		dualSenseUsb.stop()
+		DualSenseMode.setEnabled(false)
 		// Detach the decoder from the screen first, then tear down the screen.
 		stopSession()
 		if(xrStarted)
@@ -496,10 +509,30 @@ class VrStreamActivity : Activity()
 				rumbleLogBudget--
 				Log.i(TAG, "Rumble from console: left=${event.left} right=${event.right} strength=$strength gamepad=${gamepad.active}")
 			}
-			XrBridge.nativeHaptic(0, (event.left.toInt() / 255f * strength).coerceAtMost(1f), 250)
-			XrBridge.nativeHaptic(1, (event.right.toInt() / 255f * strength).coerceAtMost(1f), 250)
+			val left = (event.left.toInt() * strength).toInt().coerceIn(0, 255)
+			val right = (event.right.toInt() * strength).toInt().coerceIn(0, 255)
+			if(dualSenseUsb.connected)
+			{
+				// Wired DualSense: its own motors, left and right, like on the console.
+				dualSenseUsb.setRumble(left, right)
+				return
+			}
+			XrBridge.nativeHaptic(0, left / 255f, 250)
+			XrBridge.nativeHaptic(1, right / 255f, 250)
 			if(gamepad.active)
-				gamepadRumble(maxOf(event.left.toInt(), event.right.toInt()) / 255f * strength, 250)
+				gamepadRumble(maxOf(left, right) / 255f, 250)
+			return
+		}
+		if(event is TriggerEffectsEvent)
+		{
+			if(session !== source)
+				return
+			if(triggerLogBudget > 0)
+			{
+				triggerLogBudget--
+				Log.i(TAG, "Trigger effects: left=0x${Integer.toHexString(event.typeLeft)} right=0x${Integer.toHexString(event.typeRight)} usb=${dualSenseUsb.connected}")
+			}
+			dualSenseUsb.setTriggers(event.typeLeft, event.left, event.typeRight, event.right)
 			return
 		}
 		mainHandler.post {
@@ -602,6 +635,7 @@ class VrStreamActivity : Activity()
 		source and InputDevice.SOURCE_JOYSTICK == InputDevice.SOURCE_JOYSTICK
 
 	private var keyLogBudget = 200
+	private var triggerLogBudget = 20
 
 	override fun dispatchKeyEvent(event: KeyEvent): Boolean
 	{
@@ -699,12 +733,25 @@ class VrStreamActivity : Activity()
 	/** Rumble in the gamepad itself, where Android lets us (Android 12 and newer). */
 	private fun gamepadRumble(amplitude: Float, durationMs: Long)
 	{
-		if(Build.VERSION.SDK_INT < Build.VERSION_CODES.S || amplitude <= 0.02f)
+		if(dualSenseUsb.connected)
+		{
+			val level = (amplitude.coerceIn(0f, 1f) * 255).toInt()
+			dualSenseUsb.setRumble(level, level)
+			mainHandler.postDelayed({ dualSenseUsb.setRumble(0, 0) }, durationMs)
+			return
+		}
+		if(Build.VERSION.SDK_INT < Build.VERSION_CODES.S)
 			return
 		try
 		{
 			val device = InputDevice.getDevice(gamepadDeviceId)
 			val manager = device?.vibratorManager
+			if(amplitude <= 0.02f)
+			{
+				// The console says stop: end the last pulse instead of letting it run out.
+				manager?.cancel()
+				return
+			}
 			if(!gamepadRumbleLogged)
 			{
 				gamepadRumbleLogged = true

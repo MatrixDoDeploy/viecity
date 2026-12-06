@@ -90,6 +90,8 @@ class StreamSession(val connectInfo: ConnectInfo, val logManager: LogManager, va
 				)
 			)
 			is RumbleEvent -> _rumbleState.postValue(event)
+			// The 2D view does not ask for DualSense mode, so the console sends no trigger effects.
+			is TriggerEffectsEvent -> {}
 		}
 	}
 

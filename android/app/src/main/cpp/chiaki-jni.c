@@ -134,6 +134,12 @@ typedef struct android_chiaki_session_t
 	jmethodID java_session_event_login_pin_request_meth;
 	jmethodID java_session_event_quit_meth;
 	jmethodID java_session_event_rumble_meth;
+	jmethodID java_session_event_trigger_effects_meth;
+	// DualSense haptics arrive as a small audio stream. Like chiaki-ng on desktop, a few packets
+	// are averaged into a rumble strength for controllers without haptic actuators.
+	unsigned haptics_packets;
+	uint64_t haptics_sum_left, haptics_sum_right, haptics_samples;
+	uint8_t haptics_last_left, haptics_last_right;
 	jfieldID java_controller_state_buttons;
 	jfieldID java_controller_state_l2_state;
 	jfieldID java_controller_state_r2_state;
@@ -199,11 +205,94 @@ static void android_chiaki_event_cb(ChiakiEvent *event, void *user)
 							  (jint)event->rumble.left,
 							  (jint)event->rumble.right);
 			break;
+		case CHIAKI_EVENT_TRIGGER_EFFECTS:
+		{
+			if(!session->java_session_event_trigger_effects_meth)
+				break;
+			jbyteArray left = E->NewByteArray(env, 10);
+			jbyteArray right = E->NewByteArray(env, 10);
+			if(left && right)
+			{
+				E->SetByteArrayRegion(env, left, 0, 10, (const jbyte *)event->trigger_effects.left);
+				E->SetByteArrayRegion(env, right, 0, 10, (const jbyte *)event->trigger_effects.right);
+				E->CallVoidMethod(env, session->java_session,
+								  session->java_session_event_trigger_effects_meth,
+								  (jint)event->trigger_effects.type_left,
+								  (jint)event->trigger_effects.type_right,
+								  left, right);
+			}
+			if(left)
+				E->DeleteLocalRef(env, left);
+			if(right)
+				E->DeleteLocalRef(env, right);
+			break;
+		}
 		default:
 			break;
 	}
 
 	(*global_vm)->DetachCurrentThread(global_vm);
+}
+
+// Haptics audio: 16-bit stereo PCM at 3 kHz, one packet every 10 ms.
+#define HAPTICS_PACKETS_PER_RUMBLE 3
+#define HAPTICS_RUMBLE_MIN_STRENGTH 100
+
+static void android_chiaki_haptics_frame(uint8_t *buf, size_t buf_size, void *user)
+{
+	AndroidChiakiSession *session = user;
+	const size_t sample_size = 2 * sizeof(int16_t);
+	if(buf_size < sample_size || !session->java_session_event_rumble_meth)
+		return;
+	size_t count = buf_size / sample_size;
+	for(size_t i = 0; i < count; i++)
+	{
+		int16_t l, r;
+		memcpy(&l, buf + i * sample_size, sizeof(int16_t));
+		memcpy(&r, buf + i * sample_size + sizeof(int16_t), sizeof(int16_t));
+		session->haptics_sum_left += (uint64_t)(l < 0 ? -(int32_t)l : l) * 2;
+		session->haptics_sum_right += (uint64_t)(r < 0 ? -(int32_t)r : r) * 2;
+	}
+	session->haptics_samples += count;
+	if(++session->haptics_packets < HAPTICS_PACKETS_PER_RUMBLE)
+		return;
+
+	uint64_t avg_left = session->haptics_sum_left / session->haptics_samples;
+	uint64_t avg_right = session->haptics_sum_right / session->haptics_samples;
+	session->haptics_packets = 0;
+	session->haptics_sum_left = session->haptics_sum_right = session->haptics_samples = 0;
+	if(avg_left < HAPTICS_RUMBLE_MIN_STRENGTH)
+		avg_left = 0;
+	if(avg_right < HAPTICS_RUMBLE_MIN_STRENGTH)
+		avg_right = 0;
+	// 16-bit strength to the 8-bit rumble the app already understands.
+	uint8_t left = avg_left >= 0xffff ? 0xff : (uint8_t)(avg_left >> 8);
+	uint8_t right = avg_right >= 0xffff ? 0xff : (uint8_t)(avg_right >> 8);
+	if(avg_left && !left)
+		left = 2;
+	if(avg_right && !right)
+		right = 2;
+	if(left == session->haptics_last_left && right == session->haptics_last_right)
+		return;
+	session->haptics_last_left = left;
+	session->haptics_last_right = right;
+
+	JNIEnv *env = attach_thread_jni();
+	if(!env)
+		return;
+	E->CallVoidMethod(env, session->java_session, session->java_session_event_rumble_meth, (jint)left, (jint)right);
+	if(E->ExceptionCheck(env))
+		E->ExceptionClear(env);
+	(*global_vm)->DetachCurrentThread(global_vm);
+}
+
+// Set by the VR view: tell the console a DualSense is connected, so it sends haptics and
+// adaptive trigger effects. The 2D view keeps the plain controller.
+static bool enable_dualsense = false;
+
+JNIEXPORT void JNICALL JNI_FCN(setEnableDualSense)(JNIEnv *env, jobject obj, jboolean enabled)
+{
+	enable_dualsense = enabled;
 }
 
 JNIEXPORT void JNICALL JNI_FCN(sessionCreate)(JNIEnv *env, jobject obj, jobject result, jobject connect_info_obj, jstring log_file_str, jboolean log_verbose, jobject java_session)
@@ -271,6 +360,7 @@ JNIEXPORT void JNICALL JNI_FCN(sessionCreate)(JNIEnv *env, jobject obj, jobject 
 	connect_info.video_profile.codec = (ChiakiCodec)target_value;
 
 	connect_info.video_profile_auto_downgrade = true;
+	connect_info.enable_dualsense = enable_dualsense;
 
 	session = CHIAKI_NEW(AndroidChiakiSession);
 	if(!session)
@@ -320,6 +410,12 @@ JNIEXPORT void JNICALL JNI_FCN(sessionCreate)(JNIEnv *env, jobject obj, jobject 
 	session->java_session_event_login_pin_request_meth = E->GetMethodID(env, session->java_session_class, "eventLoginPinRequest", "(Z)V");
 	session->java_session_event_quit_meth = E->GetMethodID(env, session->java_session_class, "eventQuit", "(ILjava/lang/String;)V");
 	session->java_session_event_rumble_meth = E->GetMethodID(env, session->java_session_class, "eventRumble", "(II)V");
+	session->java_session_event_trigger_effects_meth = E->GetMethodID(env, session->java_session_class, "eventTriggerEffects", "(II[B[B)V");
+	if(E->ExceptionCheck(env))
+	{
+		E->ExceptionClear(env);
+		session->java_session_event_trigger_effects_meth = NULL;
+	}
 
 	jclass controller_state_class = E->FindClass(env, BASE_PACKAGE"/ControllerState");
 	session->java_controller_state_buttons = E->GetFieldID(env, controller_state_class, "buttons", "I");
@@ -352,6 +448,11 @@ JNIEXPORT void JNICALL JNI_FCN(sessionCreate)(JNIEnv *env, jobject obj, jobject 
 	ChiakiAudioSink audio_sink;
 	android_chiaki_audio_decoder_get_sink(&session->audio_decoder, &audio_sink);
 	chiaki_session_set_audio_sink(&session->session, &audio_sink);
+
+	ChiakiAudioSink haptics_sink = { 0 };
+	haptics_sink.user = session;
+	haptics_sink.frame_cb = android_chiaki_haptics_frame;
+	chiaki_session_set_haptics_sink(&session->session, &haptics_sink);
 
 beach:
 	if(!session && log)
