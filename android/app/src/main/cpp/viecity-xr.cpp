@@ -427,8 +427,9 @@ bool createVideoSwapchain(App &app, JNIEnv *env)
 		return false;
 	app.videoWidth = (int)swapchainInfo.width;
 	app.videoHeight = (int)swapchainInfo.height;
+	// The Quest runtime hands out a global reference here. It is not ours to delete:
+	// DeleteLocalRef on it aborts the app under CheckJNI. Keep our own reference and leave it.
 	app.videoSurface = env->NewGlobalRef(surface);
-	env->DeleteLocalRef(surface);
 	LOGI("Video surface %dx%d", app.videoWidth, app.videoHeight);
 	return true;
 }
