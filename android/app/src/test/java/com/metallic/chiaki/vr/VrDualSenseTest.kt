@@ -69,4 +69,18 @@ class VrDualSenseTest
 		assertEquals(10, r[21].toInt())
 		assertEquals(0x05, r[22].toInt())
 	}
+
+	@Test
+	fun touchpadFingers()
+	{
+		val r = report()
+		for(i in 33..40) r[i] = 0
+		r[33] = 0x05                          // finger 5 touching
+		r[34] = 0x80.toByte()                 // x = 0x780 = 1920 - 128
+		r[35] = 0x47                          // x high nibble 7, y low nibble 4
+		r[36] = 0x21                          // y = 0x214 = 532
+		r[37] = 0x86.toByte()                 // second finger lifted
+		val input = DualSenseInput.parse(r, 64)!!
+		assertEquals(listOf(TouchpadFinger(5, 0x780, 0x214)), input.fingers)
+	}
 }

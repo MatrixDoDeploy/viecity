@@ -684,7 +684,7 @@ class VrStreamActivity : Activity()
 		Log.i(TAG, "Pointer capture: $hasCapture")
 	}
 
-	/** The DualSense touchpad arrives as its own pointer device; only its click is used. */
+	/** The DualSense touchpad arrives as its own pointer device: its click and the finger positions. */
 	private fun touchpadEvent(event: MotionEvent): Boolean
 	{
 		val name = event.device?.name ?: return false
@@ -700,10 +700,35 @@ class VrStreamActivity : Activity()
 		if(touchpadLogBudget > 0)
 		{
 			touchpadLogBudget--
-			Log.i(TAG, "Touchpad ${MotionEvent.actionToString(event.actionMasked)} buttons=${event.buttonState} -> $pressed")
+			Log.i(TAG, "Touchpad ${MotionEvent.actionToString(event.actionMasked)} buttons=${event.buttonState} " +
+				"pointers=${event.pointerCount} x=${event.getX(0)} y=${event.getY(0)} source=0x${Integer.toHexString(event.source)} -> $pressed")
 		}
 		gamepad.touchpad(pressed)
+		gamepad.touchpadFingers(touchpadFingers(event))
 		return true
+	}
+
+	/** Finger positions of a touchpad event, scaled to the DualSense's 1920 x 1080. */
+	private fun touchpadFingers(event: MotionEvent): List<TouchpadFinger>
+	{
+		val action = event.actionMasked
+		if(action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL ||
+			action == MotionEvent.ACTION_HOVER_EXIT)
+			return emptyList()
+		val rangeX = event.device?.getMotionRange(MotionEvent.AXIS_X, event.source)
+		val rangeY = event.device?.getMotionRange(MotionEvent.AXIS_Y, event.source)
+		val lifted = if(action == MotionEvent.ACTION_POINTER_UP) event.actionIndex else -1
+		val list = mutableListOf<TouchpadFinger>()
+		for(i in 0 until minOf(event.pointerCount, 2))
+		{
+			if(i == lifted)
+				continue
+			fun scale(v: Float, range: InputDevice.MotionRange?, size: Int) =
+				if(range == null || range.range <= 0f) v.toInt()
+				else ((v - range.min) / range.range * (size - 1)).toInt()
+			list.add(TouchpadFinger(event.getPointerId(i), scale(event.getX(i), rangeX, 1920), scale(event.getY(i), rangeY, 1080)))
+		}
+		return list
 	}
 
 	override fun dispatchTouchEvent(event: MotionEvent): Boolean

@@ -5,6 +5,7 @@ package com.metallic.chiaki.vr
 import android.view.KeyEvent
 import com.metallic.chiaki.lib.ControllerState
 import org.junit.Assert.*
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class VrGamepadTest
@@ -155,6 +156,25 @@ class VrGamepadTest
 		assertEquals(ControllerState.BUTTON_TOUCHPAD, pad.state(1 * ms).buttons)
 		pad.touchpad(false)
 		assertEquals(0U, pad.state(2 * ms).buttons)
+	}
+
+	@Test
+	fun touchpadClick_comesWithAFinger()
+	{
+		val pad = VrGamepad()
+		pad.touchpad(true)
+		val clicked = pad.state(1 * ms).touches
+		assertTrue(clicked[0].id >= 0)
+		assertEquals(960, clicked[0].x.toInt())
+		pad.touchpad(false)
+		assertTrue(pad.state(2 * ms).touches.all { it.id < 0 })
+
+		pad.touchpadFingers(listOf(TouchpadFinger(7, 100, 200)))
+		pad.touchpad(true)
+		val real = pad.state(3 * ms).touches
+		assertEquals(7, real[0].id.toInt())
+		assertEquals(100, real[0].x.toInt())
+		assertEquals(-1, real[1].id.toInt())
 	}
 
 	@Test

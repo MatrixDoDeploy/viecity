@@ -28,7 +28,8 @@ data class DualSenseInput(
 	val hatX: Float, val hatY: Float,
 	/** Android key codes of the buttons that are down. */
 	val keys: Set<Int>,
-	val touchpad: Boolean
+	val touchpad: Boolean,
+	val fingers: List<TouchpadFinger> = emptyList()
 )
 {
 	companion object
@@ -65,7 +66,20 @@ data class DualSenseInput(
 			if(b1 and 0x40 != 0) keys.add(KeyEvent.KEYCODE_BUTTON_THUMBL)
 			if(b1 and 0x80 != 0) keys.add(KeyEvent.KEYCODE_BUTTON_THUMBR)
 			if(b2 and 0x01 != 0) keys.add(KeyEvent.KEYCODE_BUTTON_MODE)    // PS
-			return DualSenseInput(axis(1), axis(2), axis(3), axis(4), u(5) / 255f, u(6) / 255f, hx, hy, keys, b2 and 0x02 != 0)
+			// Two fingers of 4 bytes from byte 33: bit 7 of the first byte set = not touching,
+			// then 12-bit x and 12-bit y.
+			val fingers = mutableListOf<TouchpadFinger>()
+			if(length >= 41)
+				for(base in intArrayOf(33, 37))
+				{
+					val idByte = u(base)
+					if(idByte and 0x80 != 0)
+						continue
+					val x = u(base + 1) or ((u(base + 2) and 0x0f) shl 8)
+					val y = (u(base + 2) shr 4) or (u(base + 3) shl 4)
+					fingers.add(TouchpadFinger(idByte and 0x7f, x, y))
+				}
+			return DualSenseInput(axis(1), axis(2), axis(3), axis(4), u(5) / 255f, u(6) / 255f, hx, hy, keys, b2 and 0x02 != 0, fingers)
 		}
 	}
 }
@@ -241,6 +255,7 @@ class VrDualSenseUsb(private val context: Context, private val gamepad: VrGamepa
 		var failures = 0
 		var lastKeys = emptySet<Int>()
 		var lastTouchpad = false
+		var lastFingers = emptyList<TouchpadFinger>()
 		var lastAxes = FloatArray(0)
 		while(running)
 		{
@@ -259,9 +274,13 @@ class VrDualSenseUsb(private val context: Context, private val gamepad: VrGamepa
 			val touchpadChanged = input.touchpad != lastTouchpad
 			val axes = floatArrayOf(input.lx, input.ly, input.rx, input.ry, input.l2, input.r2, input.hatX, input.hatY)
 			val axesChanged = !axes.contentEquals(lastAxes)
+			val fingersChanged = input.fingers != lastFingers
+			lastFingers = input.fingers
 			lastKeys = input.keys
 			lastTouchpad = input.touchpad
 			lastAxes = axes
+			if(fingersChanged)
+				gamepad.touchpadFingers(input.fingers)
 			if(pressed.isEmpty() && released.isEmpty() && !touchpadChanged && !axesChanged)
 				continue
 			// The gamepad's menu callbacks expect the main thread, like Android's own input events.

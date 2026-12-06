@@ -4,6 +4,7 @@ package com.metallic.chiaki.vr
 
 import android.view.KeyEvent
 import com.metallic.chiaki.lib.ControllerState
+import com.metallic.chiaki.lib.ControllerTouch
 import kotlin.math.abs
 
 /**
@@ -69,6 +70,11 @@ class VrGamepad(var swapCrossMoon: Boolean = false)
 	private var pulseButton = 0U
 	private var pulseUntilNs = 0L
 	private var touchpadPulseUntilNs = 0L
+	/** Fingers on the touchpad, in DualSense coordinates (1920 x 1080). */
+	private val fingers = arrayOf(ControllerTouch(), ControllerTouch())
+	/** Id of the finger made up for a click without one, see state(). */
+	private var clickTouchId: Byte = 100
+	private var clickTouchDown = false
 	private var suppressUntilRelease = false
 	private var stickNav: Nav? = null
 	private var hatNav: Nav? = null
@@ -170,6 +176,19 @@ class VrGamepad(var swapCrossMoon: Boolean = false)
 			else keys.buttons and ControllerState.BUTTON_TOUCHPAD.inv()
 	}
 
+	/** Finger positions on the touchpad: up to two (id, x, y), x in 0..1919 and y in 0..1079. */
+	@Synchronized
+	fun touchpadFingers(list: List<TouchpadFinger>)
+	{
+		active = true
+		for(i in fingers.indices)
+		{
+			val f = list.getOrNull(i)
+			fingers[i] = if(f == null) ControllerTouch() else ControllerTouch(
+				f.x.coerceIn(0, 1919).toUShort(), f.y.coerceIn(0, 1079).toUShort(), (f.id and 0x7f).toByte())
+		}
+	}
+
 	/** What the console should see from the gamepad right now. XR thread. */
 	@Synchronized
 	fun state(nowNs: Long): ControllerState
@@ -191,6 +210,23 @@ class VrGamepad(var swapCrossMoon: Boolean = false)
 			state.buttons = state.buttons or pulseButton
 		if(nowNs < touchpadPulseUntilNs)
 			state.buttons = state.buttons or ControllerState.BUTTON_TOUCHPAD
+
+		// A real DualSense always has a finger on the pad when it is clicked, and games such as
+		// GTA only take the click together with a touch. Without a finger, one is made up in the middle.
+		val touches = fingers.map { it.copy() }.toTypedArray()
+		val clicking = state.buttons and ControllerState.BUTTON_TOUCHPAD != 0U
+		if(clicking && touches.none { it.id >= 0 })
+		{
+			if(!clickTouchDown)
+			{
+				clickTouchDown = true
+				clickTouchId = (100 + (clickTouchId - 99) % 27).toByte()
+			}
+			touches[0] = ControllerTouch(960U, 540U, clickTouchId)
+		}
+		else if(!clicking)
+			clickTouchDown = false
+		state.touches = touches
 		return state
 	}
 
@@ -279,3 +315,6 @@ class VrGamepad(var swapCrossMoon: Boolean = false)
 		return current
 	}
 }
+
+/** One finger on the DualSense touchpad. */
+data class TouchpadFinger(val id: Int, val x: Int, val y: Int)
