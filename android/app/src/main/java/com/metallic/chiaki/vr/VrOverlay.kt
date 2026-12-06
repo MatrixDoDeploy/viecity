@@ -64,10 +64,10 @@ class VrOverlay(private val context: Context)
 	}
 
 	/** Combos of the left menu button, below the screen. */
-	fun help(text: VrText): OverlayImage
+	fun help(text: VrText, gamepad: Boolean = false): OverlayImage
 	{
 		val width = 1600
-		val height = 470
+		val height = if(gamepad) 540 else 470
 		return panel(width, height, { canvas ->
 			drawLogo(canvas, 50, height / 2, 250)
 			val left = 370f
@@ -82,6 +82,8 @@ class VrOverlay(private val context: Context)
 				canvas.drawText(k, x, y, key)
 				canvas.drawText(v, x, y + 36f, value)
 			}
+			if(gamepad)
+				canvas.drawText(text.helpGamepad, left, height - 34f, paint(pink, 28f, true))
 		}, OverlayImage.PLACEMENT_BELOW, 1.15f)
 	}
 

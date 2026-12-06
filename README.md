@@ -120,6 +120,21 @@ In the VR settings either stick moves through the list and changes a value, A co
 
 If the PS5 asks for its login PIN, a PIN panel opens in the headset: up and down change a digit, left and right move, A confirms.
 
+## 🎮 Playing with a DualSense
+
+Pair the DualSense with the Quest instead of the PS5: hold **PS + Create** until the light blinks, then pair it in the Quest under **Settings → Devices → Bluetooth**. The app sends its buttons to the console together with the head camera, so the PS5 sees one single controller and never asks for a second account. To use the DualSense on the PS5 again later, connect it to the console with a USB cable once.
+
+| DualSense | Does |
+|---|---|
+| PS, short press | PS button |
+| PS, hold | Help panel |
+| PS + △ | ⚙️ VR settings |
+| PS + ✕ | 🥽 First-person button sequence |
+| PS + ○ | Put the screen back in front of you |
+| PS + □ | Switch the head camera |
+| PS + Create | Touchpad button |
+| PS + R1 / L1 | Screen larger / smaller |
+
 ## 👀 Head camera modes
 
 - **Follow.** Every turn of your head turns the camera and the screen stays in front of you. Good for looking around on foot.

@@ -7,10 +7,16 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.os.Build
 import android.os.Bundle
+import android.os.CombinedVibration
 import android.os.Handler
 import android.os.Looper
+import android.os.VibrationEffect
 import android.util.Log
+import android.view.InputDevice
+import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.Surface
 import android.view.WindowManager
 import androidx.core.content.ContextCompat
@@ -69,6 +75,10 @@ class VrStreamActivity : Activity()
 
 	private val mainHandler = Handler(Looper.getMainLooper())
 	private val mapper = VrInputMapper()
+	/** DualSense or other Bluetooth gamepad paired with the Quest. */
+	private val gamepad = VrGamepad()
+	@Volatile private var gamepadDeviceId = -1
+	private val showGamepadHelp = Runnable { helpHeld = true; refreshOverlay() }
 	private lateinit var overlay: VrOverlay
 	private lateinit var settings: VrSettings
 	private val prefs by lazy { getSharedPreferences("viecity_vr", Context.MODE_PRIVATE) }
@@ -179,6 +189,35 @@ class VrStreamActivity : Activity()
 		mapper.onHelp = { visible -> mainHandler.post { helpHeld = visible; refreshOverlay() } }
 		mapper.onOpenMenu = { mainHandler.post { openMenu() } }
 		mapper.onNav = { nav -> mainHandler.post { navigate(nav) } }
+
+		// Gamepad callbacks already run on the main thread.
+		gamepad.swapCrossMoon = Preferences(this).swapCrossMoon
+		gamepad.onNav = { nav -> navigate(nav) }
+		gamepad.onOpenMenu = { openMenu() }
+		gamepad.onFirstPerson = {
+			mapper.macro.start(ButtonMacro.egoView(), System.nanoTime())
+			gamepadRumble(0.4f, 60)
+		}
+		gamepad.onRecenter = { mapper.onRecenter?.invoke() }
+		gamepad.onHeadMode = {
+			settings.headMode = HeadMode.values()[(settings.headMode.ordinal + 1) % HeadMode.values().size]
+			applySettings(recenter = true)
+			gamepadRumble(0.4f, 60)
+		}
+		gamepad.onZoom = { dir ->
+			settings.screenAngle = (settings.screenAngle + 0.15f * dir).coerceIn(VrSettings.ANGLE_MIN, VrSettings.ANGLE_MAX)
+			applySettings()
+		}
+		gamepad.onPsHeld = { held ->
+			mainHandler.removeCallbacks(showGamepadHelp)
+			if(held)
+				mainHandler.postDelayed(showGamepadHelp, 400)
+			else if(helpHeld)
+			{
+				helpHeld = false
+				refreshOverlay()
+			}
+		}
 
 		val environment = loadEnvironment()
 		XrBridge.nativeStart(this, environment?.first, environment?.second ?: 0, environment?.third ?: 0,
@@ -332,6 +371,7 @@ class VrStreamActivity : Activity()
 		val wasMenu = panel is VrMenu
 		panel = p
 		mapper.modal = true
+		gamepad.modal = true
 		if(wasMenu && p !is VrMenu)
 			menuClosed()
 		refreshOverlay()
@@ -342,6 +382,7 @@ class VrStreamActivity : Activity()
 		val wasMenu = panel is VrMenu
 		panel = null
 		mapper.modal = false
+		gamepad.modal = false
 		if(wasMenu)
 			menuClosed()
 		refreshOverlay()
@@ -371,7 +412,7 @@ class VrStreamActivity : Activity()
 			is VrMenu -> overlay.menu(p, t)
 			is VrPinEntry -> overlay.pin(p, t)
 			is VrMessage -> overlay.message(p)
-			null -> if(helpVisible || helpHeld) overlay.help(t) else null
+			null -> if(helpVisible || helpHeld) overlay.help(t, gamepad.active) else null
 		}
 		if(image == null)
 			XrBridge.nativeHideOverlay()
@@ -433,6 +474,8 @@ class VrStreamActivity : Activity()
 			val strength = settings.rumble
 			XrBridge.nativeHaptic(0, (event.left.toInt() / 255f * strength).coerceAtMost(1f), 250)
 			XrBridge.nativeHaptic(1, (event.right.toInt() / 255f * strength).coerceAtMost(1f), 250)
+			if(gamepad.active)
+				gamepadRumble(maxOf(event.left.toInt(), event.right.toInt()) / 255f * strength, 250)
 			return
 		}
 		mainHandler.post {
@@ -531,6 +574,66 @@ class VrStreamActivity : Activity()
 		null
 	}
 
+	// --- Gamepad ---
+
+	private fun isGamepad(source: Int) =
+		source and InputDevice.SOURCE_GAMEPAD == InputDevice.SOURCE_GAMEPAD ||
+		source and InputDevice.SOURCE_JOYSTICK == InputDevice.SOURCE_JOYSTICK
+
+	override fun dispatchKeyEvent(event: KeyEvent): Boolean
+	{
+		if(isGamepad(event.source) && (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP))
+		{
+			if(event.action == KeyEvent.ACTION_DOWN && event.repeatCount > 0)
+				return true
+			if(gamepad.key(event.keyCode, event.action == KeyEvent.ACTION_DOWN, System.nanoTime()))
+			{
+				if(gamepadDeviceId != event.deviceId)
+				{
+					gamepadDeviceId = event.deviceId
+					Log.i(TAG, "Gamepad: ${event.device?.name}")
+					refreshOverlay()
+				}
+				return true
+			}
+		}
+		return super.dispatchKeyEvent(event)
+	}
+
+	override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean
+	{
+		if(event.source and InputDevice.SOURCE_CLASS_JOYSTICK == InputDevice.SOURCE_CLASS_JOYSTICK && event.action == MotionEvent.ACTION_MOVE)
+		{
+			gamepadDeviceId = event.deviceId
+			gamepad.motion(
+				event.getAxisValue(MotionEvent.AXIS_X), event.getAxisValue(MotionEvent.AXIS_Y),
+				event.getAxisValue(MotionEvent.AXIS_Z), event.getAxisValue(MotionEvent.AXIS_RZ),
+				event.getAxisValue(MotionEvent.AXIS_LTRIGGER), event.getAxisValue(MotionEvent.AXIS_RTRIGGER),
+				event.getAxisValue(MotionEvent.AXIS_HAT_X), event.getAxisValue(MotionEvent.AXIS_HAT_Y))
+			return true
+		}
+		return super.dispatchGenericMotionEvent(event)
+	}
+
+	/** Rumble in the gamepad itself, where Android lets us (Android 12 and newer). */
+	private fun gamepadRumble(amplitude: Float, durationMs: Long)
+	{
+		if(Build.VERSION.SDK_INT < Build.VERSION_CODES.S || amplitude <= 0.02f)
+			return
+		try
+		{
+			val manager = InputDevice.getDevice(gamepadDeviceId)?.vibratorManager ?: return
+			if(manager.vibratorIds.isEmpty())
+				return
+			val level = (amplitude.coerceIn(0f, 1f) * 255).toInt().coerceIn(1, 255)
+			manager.vibrate(CombinedVibration.createParallel(VibrationEffect.createOneShot(durationMs, level)))
+		}
+		catch(e: Exception)
+		{
+			Log.w(TAG, "Gamepad rumble failed", e)
+		}
+	}
+
 	// --- Calls from the XR thread ---
 
 	@Suppress("unused")
@@ -545,7 +648,10 @@ class VrStreamActivity : Activity()
 	@Suppress("unused")
 	fun onXrFrame(values: FloatArray)
 	{
-		val state = mapper.map(XrFrame(values), System.nanoTime())
+		val now = System.nanoTime()
+		val touch = mapper.map(XrFrame(values), now)
+		// Touch controllers, head camera and gamepad together are one controller for the console.
+		val state = if(gamepad.active) touch or gamepad.state(now) else touch
 		synchronized(sessionLock) { session?.setControllerState(state) }
 	}
 

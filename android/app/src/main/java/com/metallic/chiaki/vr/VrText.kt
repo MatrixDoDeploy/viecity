@@ -37,6 +37,9 @@ class VrText private constructor(val portuguese: Boolean)
 		t("Gatilho esquerdo", "Left trigger") to t("Sair do stream", "Leave the stream")
 	)
 
+	val helpGamepad get() = t("DualSense: PS + △ ajustes · PS + ✕ 1ª pessoa · PS + ○ centralizar · PS + □ câmera · PS + Create touchpad",
+		"DualSense: PS + △ settings · PS + ✕ first person · PS + ○ recenter · PS + □ head camera · PS + Create touchpad")
+
 	// Menu
 	val menuTitle get() = t("Ajustes de VR", "VR settings")
 	val menuHint get() = t("Analógico: escolher e mudar   ·   A: confirmar   ·   B: voltar ao jogo",
