@@ -175,8 +175,8 @@ adb shell am broadcast -a com.talentsache.viecity.TUNE --es speed 110 --es dead 
 # head camera mode (follow, peek, off), peek dead zone and full deflection in degrees, follow lag in seconds
 adb shell am broadcast -a com.talentsache.viecity.TUNE --es mode peek --es peekdead 12 --es peekfull 38 --es tau 0.18
 
-# screen: radius in metres, arc in radians, height offset in metres
-adb shell am broadcast -a com.talentsache.viecity.TUNE --es radius 2.0 --es angle 2.2 --es height 0
+# screen: distance in metres, visible width in radians, height offset in metres, curve 0 (flat) to 1 (around the head)
+adb shell am broadcast -a com.talentsache.viecity.TUNE --es radius 2.0 --es angle 1.66 --es height 0 --es curve 0.45
 
 # surroundings (dark, skyline, room) and their brightness 0 to 1
 adb shell am broadcast -a com.talentsache.viecity.TUNE --es environment room --es ambient 0.6

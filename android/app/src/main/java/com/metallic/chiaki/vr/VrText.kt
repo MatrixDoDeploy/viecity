@@ -55,6 +55,14 @@ class VrText private constructor(val portuguese: Boolean)
 	}
 	val screenSize get() = t("Tamanho da tela", "Screen size")
 	val screenDistance get() = t("Distância da tela", "Screen distance")
+	val screenCurve get() = t("Curvatura da tela", "Screen curve")
+	fun curve(percent: Int) = when
+	{
+		percent <= 4 -> t("Plana", "Flat")
+		percent <= 35 -> t("Suave ($percent%)", "Gentle ($percent%)")
+		percent <= 70 -> t("Média ($percent%)", "Medium ($percent%)")
+		else -> t("Forte ($percent%)", "Strong ($percent%)")
+	}
 	val screenHeight get() = t("Altura da tela", "Screen height")
 	val headCamera get() = t("Câmera da cabeça", "Head camera")
 	fun headMode(m: HeadMode) = when(m)

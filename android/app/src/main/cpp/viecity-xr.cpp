@@ -63,8 +63,11 @@ enum { ENV_DARK = 0, ENV_SKYLINE = 1, ENV_ROOM = 2 };
 enum { OVERLAY_BELOW = 0, OVERLAY_CENTER = 1 };
 
 struct Screen {
-	std::atomic<float> radius{2.0f};       // meters
-	std::atomic<float> angle{2.2f};        // arc in radians, about 126 degrees
+	std::atomic<float> radius{2.0f};       // distance from the eyes to the middle of the screen, meters
+	std::atomic<float> angle{1.66f};       // how wide the screen looks, radians (about 95 degrees)
+	// 0 = flat, 1 = bent around the head. In between the screen is part of a larger circle
+	// whose centre lies behind the head, so it curves gently and the edges do not bend away.
+	std::atomic<float> curve{0.45f};
 	std::atomic<float> height{0.0f};       // height of the center relative to the head
 	// Screen follows the head. With the head camera the picture stays in front of the eyes this way,
 	// instead of looking out past the edge of the screen.
@@ -420,13 +423,17 @@ bool createVideoSwapchain(App &app, JNIEnv *env)
 	xrGetInstanceProcAddr(app.instance, "xrCreateSwapchainAndroidSurfaceKHR", (PFN_xrVoidFunction *)&createSurfaceSwapchain);
 	XrSwapchainCreateInfo swapchainInfo = {XR_TYPE_SWAPCHAIN_CREATE_INFO};
 	swapchainInfo.usageFlags = XR_SWAPCHAIN_USAGE_SAMPLED_BIT | XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
+	// Video decoders work in 16-pixel blocks: 1080p arrives as 1088 rows with 8 rows of black
+	// padding at the bottom. Allocate the padded size and show only the real rows,
+	// otherwise the padding is squeezed into the picture as a black band at the bottom.
+	int wantedHeight = app.wantedVideoHeight.load();
 	swapchainInfo.width = (uint32_t)app.wantedVideoWidth.load();
-	swapchainInfo.height = (uint32_t)app.wantedVideoHeight.load();
+	swapchainInfo.height = (uint32_t)((wantedHeight + 15) / 16 * 16);
 	jobject surface = nullptr;
 	if(!createSurfaceSwapchain || !check(createSurfaceSwapchain(app.session, &swapchainInfo, &app.videoSwapchain, &surface), "xrCreateSwapchainAndroidSurfaceKHR"))
 		return false;
 	app.videoWidth = (int)swapchainInfo.width;
-	app.videoHeight = (int)swapchainInfo.height;
+	app.videoHeight = wantedHeight;
 	// The Quest runtime hands out a global reference here. It is not ours to delete:
 	// DeleteLocalRef on it aborts the app under CheckJNI. Keep our own reference and leave it.
 	app.videoSurface = env->NewGlobalRef(surface);
@@ -811,6 +818,30 @@ XrVector3f offsetFromScreen(const App &app, const XrQuaternionf &q, const float 
 	return p;
 }
 
+/**
+ * Cylinder radius and arc for a screen at `distance` that looks `angle` wide, bent by `curve`.
+ * curve 1 puts the eyes at the cylinder's centre; smaller values use a larger cylinder whose
+ * centre lies `radius - distance` behind the head.
+ */
+void curvedScreen(float distance, float angle, float curve, float &radius, float &centralAngle)
+{
+	radius = distance / curve;
+	float back = radius - distance;
+	float target = angle * 0.5f;
+	// Visual half-angle of the arc end grows with the arc's half-angle: find it by bisection.
+	float lo = 0.0f, hi = (float)M_PI * 0.999f;
+	for(int i = 0; i < 40; i++)
+	{
+		float mid = 0.5f * (lo + hi);
+		float seen = atan2f(radius * sinf(mid), radius * cosf(mid) - back);
+		if(seen < target)
+			lo = mid;
+		else
+			hi = mid;
+	}
+	centralAngle = lo + hi;
+}
+
 void callVoid(JNIEnv *env, jobject obj, jmethodID method)
 {
 	env->CallVoidMethod(obj, method);
@@ -930,12 +961,43 @@ void threadMain(App *appPtr)
 			cylinder.pose.orientation.z = -sy * sx;
 			cylinder.pose.orientation.w = cy * cx;
 		}
-		cylinder.pose.position.x = app.screen.pos[0];
-		cylinder.pose.position.y = app.screen.pos[1] + app.screen.height.load();
-		cylinder.pose.position.z = app.screen.pos[2];
-		cylinder.radius = app.screen.radius.load();
-		cylinder.centralAngle = app.screen.angle.load();
-		cylinder.aspectRatio = (float)app.videoWidth / (float)app.videoHeight;
+		float distance = app.screen.radius.load();
+		float viewAngle = app.screen.angle.load();
+		float curve = app.screen.curve.load();
+		float aspect = (float)app.videoWidth / (float)app.videoHeight;
+		bool flat = curve < 0.05f;
+		if(!flat)
+		{
+			float radius, centralAngle;
+			curvedScreen(distance, viewAngle, curve, radius, centralAngle);
+			const float back[3] = {0.0f, 0.0f, radius - distance};
+			cylinder.pose.position = offsetFromScreen(app, cylinder.pose.orientation, back);
+			cylinder.radius = radius;
+			cylinder.centralAngle = centralAngle;
+		}
+		else
+			cylinder.pose.position = {app.screen.pos[0], app.screen.pos[1], app.screen.pos[2]};
+		cylinder.pose.position.y += app.screen.height.load();
+		cylinder.aspectRatio = aspect;
+
+		// Flat screen: a plain rectangle at the given distance.
+		XrCompositionLayerQuad flatScreen = {XR_TYPE_COMPOSITION_LAYER_QUAD};
+		flatScreen.next = chain;
+		flatScreen.space = app.localSpace;
+		flatScreen.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+		flatScreen.subImage = cylinder.subImage;
+		flatScreen.pose.orientation = cylinder.pose.orientation;
+		{
+			const float ahead[3] = {0.0f, 0.0f, -distance};
+			flatScreen.pose.position = offsetFromScreen(app, cylinder.pose.orientation, ahead);
+			flatScreen.pose.position.y += app.screen.height.load();
+		}
+		float halfAngle = viewAngle * 0.5f < 1.3f ? viewAngle * 0.5f : 1.3f;
+		flatScreen.size.width = 2.0f * distance * tanf(halfAngle);
+		flatScreen.size.height = flatScreen.size.width / aspect;
+		const XrCompositionLayerBaseHeader *screenLayer = flat
+			? (const XrCompositionLayerBaseHeader *)&flatScreen
+			: (const XrCompositionLayerBaseHeader *)&cylinder;
 
 		// Real room behind everything, seen through the cameras.
 		XrCompositionLayerPassthroughFB room = {XR_TYPE_COMPOSITION_LAYER_PASSTHROUGH_FB};
@@ -985,7 +1047,7 @@ void threadMain(App *appPtr)
 			layers[layerCount++] = (const XrCompositionLayerBaseHeader *)&room;
 		else if(withSurround)
 			layers[layerCount++] = (const XrCompositionLayerBaseHeader *)&surround;
-		layers[layerCount++] = (const XrCompositionLayerBaseHeader *)&cylinder;
+		layers[layerCount++] = screenLayer;
 		if(app.overlaySwapchain != XR_NULL_HANDLE && app.overlayVisible)
 			layers[layerCount++] = (const XrCompositionLayerBaseHeader *)&overlay;
 		XrFrameEndInfo end = {XR_TYPE_FRAME_END_INFO};
@@ -1009,7 +1071,7 @@ void threadMain(App *appPtr)
 				destroyPassthrough(app);
 				app.hasPassthrough = false;
 			}
-			const XrCompositionLayerBaseHeader *plain[] = {(const XrCompositionLayerBaseHeader *)&cylinder};
+			const XrCompositionLayerBaseHeader *plain[] = {screenLayer};
 			end.layerCount = frameState.shouldRender ? 1 : 0;
 			end.layers = plain;
 			endResult = xrEndFrame(app.session, &end);
@@ -1186,7 +1248,7 @@ JNIEXPORT void JNICALL Java_com_metallic_chiaki_vr_XrBridge_nativeSetEnvironment
 	g_app->screen.ambient = brightness < 0.0f ? 0.0f : (brightness > 1.0f ? 1.0f : brightness);
 }
 
-JNIEXPORT void JNICALL Java_com_metallic_chiaki_vr_XrBridge_nativeSetScreen(JNIEnv *, jobject, jfloat radius, jfloat angle, jfloat height)
+JNIEXPORT void JNICALL Java_com_metallic_chiaki_vr_XrBridge_nativeSetScreen(JNIEnv *, jobject, jfloat radius, jfloat angle, jfloat height, jfloat curve)
 {
 	std::lock_guard<std::mutex> lock(g_appLock);
 	if(!g_app)
@@ -1194,6 +1256,7 @@ JNIEXPORT void JNICALL Java_com_metallic_chiaki_vr_XrBridge_nativeSetScreen(JNIE
 	g_app->screen.radius = radius;
 	g_app->screen.angle = angle;
 	g_app->screen.height = height;
+	g_app->screen.curve = curve < 0.0f ? 0.0f : (curve > 1.0f ? 1.0f : curve);
 }
 
 }

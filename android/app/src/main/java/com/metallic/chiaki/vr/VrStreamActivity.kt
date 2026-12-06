@@ -42,7 +42,7 @@ object XrBridge
 	external fun nativeHideOverlay()
 	external fun nativeHaptic(hand: Int, amplitude: Float, durationMs: Int)
 	external fun nativeRecenter()
-	external fun nativeSetScreen(radius: Float, angle: Float, height: Float)
+	external fun nativeSetScreen(radius: Float, angle: Float, height: Float, curve: Float)
 	external fun nativeSetFollow(follow: Boolean, tau: Float)
 	external fun nativeSetEnvironment(mode: Int, brightness: Float)
 }
@@ -129,6 +129,7 @@ class VrStreamActivity : Activity()
 			intent.getStringExtra("radius")?.toFloatOrNull()?.let { s.screenRadius = it }
 			intent.getStringExtra("angle")?.toFloatOrNull()?.let { s.screenAngle = it }
 			intent.getStringExtra("height")?.toFloatOrNull()?.let { s.screenHeight = it }
+			intent.getStringExtra("curve")?.toFloatOrNull()?.let { s.screenCurve = it }
 			intent.getStringExtra("tau")?.toFloatOrNull()?.let { s.followTau = it }
 			intent.getStringExtra("mode")?.let { name -> HeadMode.values().firstOrNull { it.name.equals(name, true) }?.let { s.headMode = it } }
 			intent.getStringExtra("peekdead")?.toFloatOrNull()?.let { s.peekDead = it }
@@ -169,7 +170,7 @@ class VrStreamActivity : Activity()
 			// Screen size as an arc, between a small TV and almost all around the head.
 			mainHandler.post {
 				settings.screenAngle = (settings.screenAngle * (1f + delta * 0.6f)).coerceIn(VrSettings.ANGLE_MIN, VrSettings.ANGLE_MAX)
-				XrBridge.nativeSetScreen(settings.screenRadius, settings.screenAngle, settings.screenHeight)
+				XrBridge.nativeSetScreen(settings.screenRadius, settings.screenAngle, settings.screenHeight, settings.screenCurve)
 			}
 		}
 		mapper.onNotice = { text ->
@@ -276,7 +277,7 @@ class VrStreamActivity : Activity()
 	{
 		settings.clamp()
 		settings.applyTo(mapper.tuning)
-		XrBridge.nativeSetScreen(settings.screenRadius, settings.screenAngle, settings.screenHeight)
+		XrBridge.nativeSetScreen(settings.screenRadius, settings.screenAngle, settings.screenHeight, settings.screenCurve)
 		XrBridge.nativeSetEnvironment(settings.environment.native, settings.environmentBrightness)
 		if(recenter)
 		{
@@ -301,6 +302,9 @@ class VrStreamActivity : Activity()
 			}),
 			VrMenuItem({ text.screenSize }, { "${s.screenDegrees}°" }, change = { dir ->
 				s.screenAngle = step(s.screenAngle, 0.1f, dir, VrSettings.ANGLE_MIN, VrSettings.ANGLE_MAX); applySettings()
+			}),
+			VrMenuItem({ text.screenCurve }, { text.curve(s.curvePercent) }, change = { dir ->
+				s.screenCurve = step(s.screenCurve, 0.1f, dir, 0f, 1f); applySettings()
 			}),
 			VrMenuItem({ text.screenDistance }, { String.format("%.1f m", s.screenRadius) }, change = { dir ->
 				s.screenRadius = step(s.screenRadius, 0.1f, dir, VrSettings.RADIUS_MIN, VrSettings.RADIUS_MAX); applySettings()

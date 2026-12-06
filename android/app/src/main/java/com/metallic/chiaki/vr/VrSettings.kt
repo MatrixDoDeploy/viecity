@@ -49,10 +49,13 @@ data class VrSettings(
 	var handAim: Boolean = true,
 	/** How long the screen takes to catch up with the head, in seconds. */
 	var followTau: Float = 0.14f,
-	/** Arc of the curved screen in radians. */
-	var screenAngle: Float = 2.6f,
-	var screenRadius: Float = 1.8f,
+	/** How wide the screen looks, in radians. 95 degrees fills the view without hiding the HUD. */
+	var screenAngle: Float = 1.66f,
+	/** Distance from the eyes to the middle of the screen, metres. */
+	var screenRadius: Float = 2.0f,
 	var screenHeight: Float = 0f,
+	/** 0 flat, 1 bent all around the head. A gentle curve keeps the edges from bending away. */
+	var screenCurve: Float = 0.45f,
 	var environment: VrEnvironment = VrEnvironment.DARK,
 	/** Brightness of the sunset, or how much of the real room shows, 0 to 1. */
 	var environmentBrightness: Float = 0.35f,
@@ -65,7 +68,7 @@ data class VrSettings(
 	companion object
 	{
 		const val ANGLE_MIN = 1.0f
-		const val ANGLE_MAX = 3.0f
+		const val ANGLE_MAX = 2.6f
 		const val RADIUS_MIN = 1.2f
 		const val RADIUS_MAX = 4.0f
 		const val HEIGHT_MIN = -0.6f
@@ -77,6 +80,7 @@ data class VrSettings(
 
 	val sensitivityLevel get() = ((260f - headSpeed) / 20f).roundToInt().coerceIn(1, 10)
 	val screenDegrees get() = (screenAngle * 180f / Math.PI.toFloat()).roundToInt()
+	val curvePercent get() = (screenCurve * 100f).roundToInt()
 
 	fun applyPreset(preset: VrPreset)
 	{
@@ -84,28 +88,28 @@ data class VrSettings(
 		{
 			VrPreset.IMMERSIVE ->
 			{
-				screenAngle = 2.6f; screenRadius = 1.8f; screenHeight = 0f
+				screenAngle = 1.66f; screenRadius = 2.0f; screenHeight = 0f; screenCurve = 0.45f
 				headMode = HeadMode.FOLLOW; followTau = 0.14f
 				environment = VrEnvironment.DARK
 				rumble = 1.2f
 			}
 			VrPreset.CINEMA ->
 			{
-				screenAngle = 2.0f; screenRadius = 2.5f; screenHeight = 0f
+				screenAngle = 1.31f; screenRadius = 2.6f; screenHeight = 0f; screenCurve = 0.3f
 				headMode = HeadMode.OFF; followTau = 0.18f
 				environment = VrEnvironment.SKYLINE; environmentBrightness = 0.25f
 				rumble = 1.0f
 			}
 			VrPreset.DRIVING ->
 			{
-				screenAngle = 2.4f; screenRadius = 1.9f; screenHeight = 0f
+				screenAngle = 1.57f; screenRadius = 2.0f; screenHeight = 0f; screenCurve = 0.45f
 				headMode = HeadMode.PEEK; followTau = 0.18f
 				environment = VrEnvironment.DARK
 				rumble = 1.2f
 			}
 			VrPreset.ROOM ->
 			{
-				screenAngle = 1.8f; screenRadius = 2.5f; screenHeight = 0f
+				screenAngle = 1.22f; screenRadius = 2.5f; screenHeight = 0f; screenCurve = 0.2f
 				headMode = HeadMode.OFF; followTau = 0.18f
 				environment = VrEnvironment.ROOM; environmentBrightness = 0.6f
 				rumble = 1.0f
@@ -131,6 +135,7 @@ data class VrSettings(
 		screenAngle = screenAngle.coerceIn(ANGLE_MIN, ANGLE_MAX)
 		screenRadius = screenRadius.coerceIn(RADIUS_MIN, RADIUS_MAX)
 		screenHeight = screenHeight.coerceIn(HEIGHT_MIN, HEIGHT_MAX)
+		screenCurve = screenCurve.coerceIn(0f, 1f)
 		environmentBrightness = environmentBrightness.coerceIn(0f, 1f)
 		rumble = rumble.coerceIn(0f, RUMBLE_MAX)
 		followTau = followTau.coerceIn(0f, 0.6f)
@@ -142,16 +147,16 @@ data class VrSettings(
 /** Reads and writes VrSettings in SharedPreferences. */
 object VrSettingsStore
 {
-	private const val VERSION = 1
+	/** 2: the screen got a curve setting and smaller defaults, older screen sizes are reset. */
+	private const val VERSION = 2
 
 	fun load(prefs: SharedPreferences): VrSettings
 	{
 		val s = VrSettings()
-		if(prefs.getInt("version", 0) != VERSION)
+		val version = prefs.getInt("version", 0)
+		if(version == 0)
 		{
-			// Older builds only kept the screen size.
-			if(prefs.contains("screen_angle"))
-				s.screenAngle = prefs.getFloat("screen_angle", s.screenAngle)
+			// The first builds kept only a screen size, in the old meaning. Start fresh.
 			s.clamp()
 			return s
 		}
@@ -167,6 +172,15 @@ object VrSettingsStore
 		s.screenAngle = prefs.getFloat("screen_angle", s.screenAngle)
 		s.screenRadius = prefs.getFloat("screen_radius", s.screenRadius)
 		s.screenHeight = prefs.getFloat("screen_height", s.screenHeight)
+		s.screenCurve = prefs.getFloat("screen_curve", s.screenCurve)
+		if(version < 2)
+		{
+			// Version 1 drew the screen far too wide and bent around the head.
+			val fresh = VrSettings()
+			s.screenAngle = fresh.screenAngle
+			s.screenRadius = fresh.screenRadius
+			s.screenCurve = fresh.screenCurve
+		}
 		s.environment = enumOr(prefs.getString("environment", null), s.environment)
 		s.environmentBrightness = prefs.getFloat("environment_brightness", s.environmentBrightness)
 		s.rumble = prefs.getFloat("rumble", s.rumble)
@@ -192,6 +206,7 @@ object VrSettingsStore
 			.putFloat("screen_angle", s.screenAngle)
 			.putFloat("screen_radius", s.screenRadius)
 			.putFloat("screen_height", s.screenHeight)
+			.putFloat("screen_curve", s.screenCurve)
 			.putString("environment", s.environment.name)
 			.putFloat("environment_brightness", s.environmentBrightness)
 			.putFloat("rumble", s.rumble)
