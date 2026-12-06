@@ -623,8 +623,41 @@ class VrStreamActivity : Activity()
 		return super.dispatchKeyEvent(event)
 	}
 
+	private var touchpadLogBudget = 20
+
+	/** The DualSense touchpad arrives as its own pointer device; only its click is used. */
+	private fun touchpadEvent(event: MotionEvent): Boolean
+	{
+		val name = event.device?.name ?: return false
+		if(!name.contains("Touchpad", ignoreCase = true))
+			return false
+		val pressed = when(event.actionMasked)
+		{
+			// Only the physical click counts, not a finger resting on the pad.
+			MotionEvent.ACTION_BUTTON_PRESS -> true
+			MotionEvent.ACTION_BUTTON_RELEASE, MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> false
+			else -> event.buttonState and MotionEvent.BUTTON_PRIMARY != 0
+		}
+		if(touchpadLogBudget > 0)
+		{
+			touchpadLogBudget--
+			Log.i(TAG, "Touchpad ${MotionEvent.actionToString(event.actionMasked)} buttons=${event.buttonState} -> $pressed")
+		}
+		gamepad.touchpad(pressed)
+		return true
+	}
+
+	override fun dispatchTouchEvent(event: MotionEvent): Boolean
+	{
+		if(touchpadEvent(event))
+			return true
+		return super.dispatchTouchEvent(event)
+	}
+
 	override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean
 	{
+		if(touchpadEvent(event))
+			return true
 		if(event.source and InputDevice.SOURCE_CLASS_JOYSTICK == InputDevice.SOURCE_CLASS_JOYSTICK && event.action == MotionEvent.ACTION_MOVE)
 		{
 			gamepadDeviceId = event.deviceId

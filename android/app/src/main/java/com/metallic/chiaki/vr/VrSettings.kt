@@ -50,12 +50,12 @@ data class VrSettings(
 	/** How long the screen takes to catch up with the head, in seconds. */
 	var followTau: Float = 0.14f,
 	/** How wide the screen looks, in radians. 95 degrees fills the view without hiding the HUD. */
-	var screenAngle: Float = 1.66f,
+	var screenAngle: Float = 1.45f,
 	/** Distance from the eyes to the middle of the screen, metres. */
 	var screenRadius: Float = 2.0f,
 	var screenHeight: Float = 0f,
 	/** 0 flat, 1 bent all around the head. A gentle curve keeps the edges from bending away. */
-	var screenCurve: Float = 0.45f,
+	var screenCurve: Float = 0.8f,
 	/** The game's own colours, enlarged and dimmed around the screen, instead of black. */
 	var environment: VrEnvironment = VrEnvironment.GLOW,
 	/** Brightness of the glow or the sunset, or how much of the real room shows, 0 to 1. */
@@ -89,14 +89,14 @@ data class VrSettings(
 		{
 			VrPreset.IMMERSIVE ->
 			{
-				screenAngle = 1.66f; screenRadius = 2.0f; screenHeight = 0f; screenCurve = 0.45f
+				screenAngle = 1.45f; screenRadius = 2.0f; screenHeight = 0f; screenCurve = 0.8f
 				headMode = HeadMode.FOLLOW; followTau = 0.14f
 				environment = VrEnvironment.GLOW; environmentBrightness = 0.3f
 				rumble = 1.2f
 			}
 			VrPreset.FULL ->
 			{
-				screenAngle = 2.3f; screenRadius = 1.9f; screenHeight = 0f; screenCurve = 0.7f
+				screenAngle = 1.85f; screenRadius = 1.9f; screenHeight = 0f; screenCurve = 0.9f
 				headMode = HeadMode.FOLLOW; followTau = 0.14f
 				environment = VrEnvironment.GLOW; environmentBrightness = 0.3f
 				rumble = 1.2f
@@ -110,7 +110,7 @@ data class VrSettings(
 			}
 			VrPreset.DRIVING ->
 			{
-				screenAngle = 1.57f; screenRadius = 2.0f; screenHeight = 0f; screenCurve = 0.45f
+				screenAngle = 1.45f; screenRadius = 2.0f; screenHeight = 0f; screenCurve = 0.8f
 				headMode = HeadMode.PEEK; followTau = 0.18f
 				environment = VrEnvironment.GLOW; environmentBrightness = 0.3f
 				rumble = 1.2f
@@ -156,7 +156,8 @@ data class VrSettings(
 object VrSettingsStore
 {
 	/** 2: the screen got a curve setting and smaller defaults, older screen sizes are reset. */
-	private const val VERSION = 3
+	/** 4: the screen became smaller and rounder, so the HUD in the corners stays in view. */
+	private const val VERSION = 4
 
 	fun load(prefs: SharedPreferences): VrSettings
 	{
@@ -183,9 +184,9 @@ object VrSettingsStore
 		s.screenCurve = prefs.getFloat("screen_curve", s.screenCurve)
 		if(version < 3 && s.environment == VrEnvironment.DARK)
 			s.environment = VrEnvironment.GLOW
-		if(version < 2)
+		if(version < 4)
 		{
-			// Version 1 drew the screen far too wide and bent around the head.
+			// Older versions drew the screen too wide, so the corners were out of view.
 			val fresh = VrSettings()
 			s.screenAngle = fresh.screenAngle
 			s.screenRadius = fresh.screenRadius

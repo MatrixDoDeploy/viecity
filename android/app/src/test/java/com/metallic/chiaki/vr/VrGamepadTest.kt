@@ -148,6 +148,16 @@ class VrGamepadTest
 	}
 
 	@Test
+	fun touchpadClick_reachesConsole()
+	{
+		val pad = VrGamepad()
+		pad.touchpad(true)
+		assertEquals(ControllerState.BUTTON_TOUCHPAD, pad.state(1 * ms).buttons)
+		pad.touchpad(false)
+		assertEquals(0U, pad.state(2 * ms).buttons)
+	}
+
+	@Test
 	fun unknownKey_isLeftAlone()
 	{
 		val pad = VrGamepad()

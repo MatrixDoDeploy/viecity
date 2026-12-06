@@ -152,6 +152,24 @@ class VrGamepad(var swapCrossMoon: Boolean = false)
 		return true
 	}
 
+	/** Click of the DualSense touchpad, which the Quest reports as a separate device. */
+	@Synchronized
+	fun touchpad(pressed: Boolean)
+	{
+		active = true
+		val wasPressed = keys.buttons and ControllerState.BUTTON_TOUCHPAD != 0U
+		if(pressed == wasPressed)
+			return
+		if(modal)
+		{
+			if(pressed)
+				onNav?.invoke(Nav.SELECT)
+			return
+		}
+		keys.buttons = if(pressed) keys.buttons or ControllerState.BUTTON_TOUCHPAD
+			else keys.buttons and ControllerState.BUTTON_TOUCHPAD.inv()
+	}
+
 	/** What the console should see from the gamepad right now. XR thread. */
 	@Synchronized
 	fun state(nowNs: Long): ControllerState
