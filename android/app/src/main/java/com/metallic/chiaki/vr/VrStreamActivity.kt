@@ -663,6 +663,7 @@ class VrStreamActivity : Activity()
 	}
 
 	private var touchpadLogBudget = 20
+	private var capturedLogBudget = 10
 	@Volatile private var rumbleLogBudget = 15
 	private var gamepadRumbleLogged = false
 
@@ -673,9 +674,22 @@ class VrStreamActivity : Activity()
 			return
 		// Without capture the Quest turns the DualSense touchpad into a system pointer and its
 		// clicks never reach the app. Captured, they arrive here with their button state.
+		// Captured events only go to the focused view, and this window has no focusable content,
+		// so without these lines every touchpad event was dropped.
 		val view = window.decorView
-		view.setOnCapturedPointerListener { _, event -> touchpadEvent(event) }
+		view.isFocusable = true
+		view.isFocusableInTouchMode = true
+		view.requestFocus()
+		view.setOnCapturedPointerListener { _, event ->
+			if(capturedLogBudget > 0)
+			{
+				capturedLogBudget--
+				Log.i(TAG, "Captured ${MotionEvent.actionToString(event.actionMasked)} device=${event.device?.name} source=0x${Integer.toHexString(event.source)}")
+			}
+			touchpadEvent(event)
+		}
 		view.requestPointerCapture()
+		Log.i(TAG, "Pointer capture requested, focused=${view.isFocused}")
 	}
 
 	override fun onPointerCaptureChanged(hasCapture: Boolean)
