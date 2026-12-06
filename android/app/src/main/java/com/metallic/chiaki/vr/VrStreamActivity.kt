@@ -491,6 +491,11 @@ class VrStreamActivity : Activity()
 			if(session !== source)
 				return
 			val strength = settings.rumble
+			if(rumbleLogBudget > 0)
+			{
+				rumbleLogBudget--
+				Log.i(TAG, "Rumble from console: left=${event.left} right=${event.right} strength=$strength gamepad=${gamepad.active}")
+			}
 			XrBridge.nativeHaptic(0, (event.left.toInt() / 255f * strength).coerceAtMost(1f), 250)
 			XrBridge.nativeHaptic(1, (event.right.toInt() / 255f * strength).coerceAtMost(1f), 250)
 			if(gamepad.active)
@@ -596,7 +601,7 @@ class VrStreamActivity : Activity()
 		source and InputDevice.SOURCE_GAMEPAD == InputDevice.SOURCE_GAMEPAD ||
 		source and InputDevice.SOURCE_JOYSTICK == InputDevice.SOURCE_JOYSTICK
 
-	private var keyLogBudget = 60
+	private var keyLogBudget = 200
 
 	override fun dispatchKeyEvent(event: KeyEvent): Boolean
 	{
@@ -624,6 +629,26 @@ class VrStreamActivity : Activity()
 	}
 
 	private var touchpadLogBudget = 20
+	@Volatile private var rumbleLogBudget = 15
+	private var gamepadRumbleLogged = false
+
+	override fun onWindowFocusChanged(hasFocus: Boolean)
+	{
+		super.onWindowFocusChanged(hasFocus)
+		if(!hasFocus || Build.VERSION.SDK_INT < Build.VERSION_CODES.O)
+			return
+		// Without capture the Quest turns the DualSense touchpad into a system pointer and its
+		// clicks never reach the app. Captured, they arrive here with their button state.
+		val view = window.decorView
+		view.setOnCapturedPointerListener { _, event -> touchpadEvent(event) }
+		view.requestPointerCapture()
+	}
+
+	override fun onPointerCaptureChanged(hasCapture: Boolean)
+	{
+		super.onPointerCaptureChanged(hasCapture)
+		Log.i(TAG, "Pointer capture: $hasCapture")
+	}
 
 	/** The DualSense touchpad arrives as its own pointer device; only its click is used. */
 	private fun touchpadEvent(event: MotionEvent): Boolean
@@ -678,8 +703,15 @@ class VrStreamActivity : Activity()
 			return
 		try
 		{
-			val manager = InputDevice.getDevice(gamepadDeviceId)?.vibratorManager ?: return
-			if(manager.vibratorIds.isEmpty())
+			val device = InputDevice.getDevice(gamepadDeviceId)
+			val manager = device?.vibratorManager
+			if(!gamepadRumbleLogged)
+			{
+				gamepadRumbleLogged = true
+				Log.i(TAG, "Gamepad rumble: device=${device?.name} vibrators=${manager?.vibratorIds?.size} " +
+					"amplitudeControl=${manager?.vibratorIds?.firstOrNull()?.let { manager.getVibrator(it).hasAmplitudeControl() }}")
+			}
+			if(manager == null || manager.vibratorIds.isEmpty())
 				return
 			val level = (amplitude.coerceIn(0f, 1f) * 255).toInt().coerceIn(1, 255)
 			manager.vibrate(CombinedVibration.createParallel(VibrationEffect.createOneShot(durationMs, level)))
