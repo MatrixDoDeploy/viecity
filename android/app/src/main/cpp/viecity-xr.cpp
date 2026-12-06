@@ -10,6 +10,7 @@
 #include <android/log.h>
 #include <EGL/egl.h>
 #include <GLES3/gl3.h>
+#include <GLES2/gl2ext.h>   // GL_TEXTURE_EXTERNAL_OES
 
 #define XR_USE_PLATFORM_ANDROID
 #define XR_USE_GRAPHICS_API_OPENGL_ES
@@ -123,6 +124,28 @@ struct App {
 	bool hasImageLayout = false, hasLayerSettings = false, hasColorScale = false, hasEquirect = false;
 	bool hasPassthrough = false;
 	bool glowFailed = false;
+
+	// Video through our own texture (SurfaceTexture + GL) instead of straight into an Android
+	// surface swapchain. Needed for the glow, which continues the picture past the screen edge.
+	std::atomic<bool> wantGl{false};
+	bool usingGl = false;
+	// Set by nativeSetVideoOutput: rebuild the video output even when nothing about it changed,
+	// because Kotlin is waiting for onXrSurface.
+	std::atomic<bool> rebuildVideo{false};
+	struct {
+		GLuint externalTex = 0;
+		jobject surfaceTexture = nullptr;            // global reference
+		jmethodID updateTexImage = nullptr, getTransformMatrix = nullptr, release = nullptr;
+		jfloatArray matrixArray = nullptr;           // global reference
+		float texMatrix[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+		GLuint progScreen = 0, progDownExternal = 0, progDown = 0, progGlow = 0;
+		GLuint vao = 0, fbo = 0;
+		GLuint small[2] = {0, 0};
+		int smallW[2] = {256, 32}, smallH[2] = {144, 18};
+		XrSwapchain screenSwapchain = XR_NULL_HANDLE, glowSwapchain = XR_NULL_HANDLE;
+		std::vector<XrSwapchainImageOpenGLESKHR> screenImages, glowImages;
+		int glowW = 640, glowH = 360;
+	} gl;
 
 	// Surroundings: a panorama image (2:1), uploaded once and only displayed afterwards
 	std::vector<uint8_t> envPixels;
@@ -419,8 +442,390 @@ void updateOverlay(App &app)
 	uploadImage(app.overlaySwapchain, pixels, w, h);
 }
 
+// ---------------------------------------------------------------------------------------------
+// Video through GL: decoder -> SurfaceTexture -> our shaders -> screen and glow swapchains.
+
+// How much larger the glow is than the screen, in each direction.
+const float kGlowScale = 2.5f;
+
+const char *kVertexShader = R"(#version 300 es
+out vec2 uv;
+void main()
+{
+	vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+	uv = p;
+	gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}
+)";
+
+// The screen: the picture itself. Values are written into an sRGB image, so they are
+// made linear first. The last few percent towards the edge fade out over the glow.
+const char *kScreenShader = R"(#version 300 es
+#extension GL_OES_EGL_image_external_essl3 : require
+precision mediump float;
+uniform samplerExternalOES tex;
+uniform mat4 texMatrix;
+uniform vec2 feather;
+in vec2 uv;
+out vec4 color;
+void main()
+{
+	vec3 c = texture(tex, (texMatrix * vec4(uv, 0.0, 1.0)).xy).rgb;
+	vec2 e = min(uv, 1.0 - uv);
+	float a = feather.x > 0.0 ? smoothstep(0.0, feather.x, e.x) * smoothstep(0.0, feather.y, e.y) : 1.0;
+	color = vec4(pow(c, vec3(2.2)) * a, a);
+}
+)";
+
+// First blur step: average four taps of the video into a small texture.
+const char *kDownExternalShader = R"(#version 300 es
+#extension GL_OES_EGL_image_external_essl3 : require
+precision mediump float;
+uniform samplerExternalOES tex;
+uniform mat4 texMatrix;
+uniform vec2 texel;
+in vec2 uv;
+out vec4 color;
+vec3 tap(vec2 o) { return texture(tex, (texMatrix * vec4(clamp(uv + o, 0.0, 1.0), 0.0, 1.0)).xy).rgb; }
+void main()
+{
+	vec2 h = texel * 0.5;
+	color = vec4((tap(vec2(-h.x, -h.y)) + tap(vec2(h.x, -h.y)) + tap(vec2(-h.x, h.y)) + tap(vec2(h.x, h.y))) * 0.25, 1.0);
+}
+)";
+
+// Second blur step: 3x3 average into a tiny texture. Bilinear upscaling then makes it soft.
+const char *kDownShader = R"(#version 300 es
+precision mediump float;
+uniform sampler2D tex;
+uniform vec2 texel;
+in vec2 uv;
+out vec4 color;
+void main()
+{
+	vec3 s = vec3(0.0);
+	for(int y = -1; y <= 1; y++)
+		for(int x = -1; x <= 1; x++)
+			s += texture(tex, clamp(uv + vec2(float(x), float(y)) * texel, 0.0, 1.0)).rgb;
+	color = vec4(s / 9.0, 1.0);
+}
+)";
+
+// The glow: the blurred picture, aligned with the screen, continued past its edges with the
+// edge colours and fading out with distance.
+const char *kGlowShader = R"(#version 300 es
+precision mediump float;
+uniform sampler2D tex;
+uniform vec2 scale;      // glow size / screen size
+uniform float aspect;    // screen width / height
+uniform float strength;
+in vec2 uv;
+out vec4 color;
+void main()
+{
+	vec2 v = (uv - 0.5) * scale + 0.5;
+	vec2 outside = max(abs(v - 0.5) - 0.5, 0.0);
+	float d = length(outside * vec2(aspect, 1.0));   // in screen heights
+	float fade = 1.0 - smoothstep(0.0, 0.85, d);
+	vec3 c = texture(tex, clamp(v, 0.0, 1.0)).rgb * fade * fade * strength;
+	color = vec4(pow(c, vec3(2.2)), 1.0);
+}
+)";
+
+GLuint compileProgram(const char *fragment, const char *name)
+{
+	auto compile = [&](GLenum type, const char *src) -> GLuint {
+		GLuint sh = glCreateShader(type);
+		glShaderSource(sh, 1, &src, nullptr);
+		glCompileShader(sh);
+		GLint ok = 0;
+		glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+		if(!ok)
+		{
+			char log[512] = {};
+			glGetShaderInfoLog(sh, sizeof(log), nullptr, log);
+			LOGE("Shader %s: %s", name, log);
+			glDeleteShader(sh);
+			return 0;
+		}
+		return sh;
+	};
+	GLuint vs = compile(GL_VERTEX_SHADER, kVertexShader);
+	GLuint fs = compile(GL_FRAGMENT_SHADER, fragment);
+	if(!vs || !fs)
+		return 0;
+	GLuint prog = glCreateProgram();
+	glAttachShader(prog, vs);
+	glAttachShader(prog, fs);
+	glLinkProgram(prog);
+	glDeleteShader(vs);
+	glDeleteShader(fs);
+	GLint ok = 0;
+	glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+	if(!ok)
+	{
+		LOGE("Program %s did not link", name);
+		glDeleteProgram(prog);
+		return 0;
+	}
+	return prog;
+}
+
+GLuint makeTexture(int w, int h)
+{
+	GLuint tex = 0;
+	glGenTextures(1, &tex);
+	glBindTexture(GL_TEXTURE_2D, tex);
+	glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, w, h);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	glBindTexture(GL_TEXTURE_2D, 0);
+	return tex;
+}
+
+bool enumerateImages(XrSwapchain swapchain, std::vector<XrSwapchainImageOpenGLESKHR> &images)
+{
+	uint32_t count = 0;
+	if(XR_FAILED(xrEnumerateSwapchainImages(swapchain, 0, &count, nullptr)) || count == 0)
+		return false;
+	images.assign(count, {XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_ES_KHR});
+	return XR_SUCCEEDED(xrEnumerateSwapchainImages(swapchain, count, &count, (XrSwapchainImageBaseHeader *)images.data()));
+}
+
+void destroyVideoGl(App &app, JNIEnv *env)
+{
+	auto &g = app.gl;
+	if(g.surfaceTexture)
+	{
+		env->CallVoidMethod(g.surfaceTexture, g.release);
+		if(env->ExceptionCheck())
+			env->ExceptionClear();
+		env->DeleteGlobalRef(g.surfaceTexture);
+		g.surfaceTexture = nullptr;
+	}
+	if(g.matrixArray)
+	{
+		env->DeleteGlobalRef(g.matrixArray);
+		g.matrixArray = nullptr;
+	}
+	if(g.screenSwapchain != XR_NULL_HANDLE)
+		xrDestroySwapchain(g.screenSwapchain);
+	if(g.glowSwapchain != XR_NULL_HANDLE)
+		xrDestroySwapchain(g.glowSwapchain);
+	g.screenSwapchain = g.glowSwapchain = XR_NULL_HANDLE;
+	g.screenImages.clear();
+	g.glowImages.clear();
+	GLuint programs[] = {g.progScreen, g.progDownExternal, g.progDown, g.progGlow};
+	for(GLuint p : programs)
+		if(p)
+			glDeleteProgram(p);
+	g.progScreen = g.progDownExternal = g.progDown = g.progGlow = 0;
+	if(g.externalTex)
+		glDeleteTextures(1, &g.externalTex);
+	glDeleteTextures(2, g.small);
+	g.externalTex = g.small[0] = g.small[1] = 0;
+	if(g.fbo)
+		glDeleteFramebuffers(1, &g.fbo);
+	if(g.vao)
+		glDeleteVertexArrays(1, &g.vao);
+	g.fbo = g.vao = 0;
+	app.usingGl = false;
+}
+
+bool createVideoGl(App &app, JNIEnv *env)
+{
+	auto &g = app.gl;
+	int w = app.wantedVideoWidth.load(), h = app.wantedVideoHeight.load();
+
+	g.progScreen = compileProgram(kScreenShader, "screen");
+	g.progDownExternal = compileProgram(kDownExternalShader, "down external");
+	g.progDown = compileProgram(kDownShader, "down");
+	g.progGlow = compileProgram(kGlowShader, "glow");
+	if(!g.progScreen || !g.progDownExternal || !g.progDown || !g.progGlow)
+		return false;
+	glGenVertexArrays(1, &g.vao);
+	glGenFramebuffers(1, &g.fbo);
+	for(int i = 0; i < 2; i++)
+		g.small[i] = makeTexture(g.smallW[i], g.smallH[i]);
+
+	glGenTextures(1, &g.externalTex);
+	glBindTexture(GL_TEXTURE_EXTERNAL_OES, g.externalTex);
+	glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+	glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	glBindTexture(GL_TEXTURE_EXTERNAL_OES, 0);
+
+	// SurfaceTexture on this thread's GL context, and a Surface for the decoder.
+	jclass stClass = env->FindClass("android/graphics/SurfaceTexture");
+	jclass surfaceClass = env->FindClass("android/view/Surface");
+	if(!stClass || !surfaceClass)
+	{
+		env->ExceptionClear();
+		return false;
+	}
+	jmethodID stInit = env->GetMethodID(stClass, "<init>", "(I)V");
+	jmethodID setSize = env->GetMethodID(stClass, "setDefaultBufferSize", "(II)V");
+	g.updateTexImage = env->GetMethodID(stClass, "updateTexImage", "()V");
+	g.getTransformMatrix = env->GetMethodID(stClass, "getTransformMatrix", "([F)V");
+	g.release = env->GetMethodID(stClass, "release", "()V");
+	jmethodID surfaceInit = env->GetMethodID(surfaceClass, "<init>", "(Landroid/graphics/SurfaceTexture;)V");
+	jobject st = env->NewObject(stClass, stInit, (jint)g.externalTex);
+	if(env->ExceptionCheck() || !st)
+	{
+		env->ExceptionClear();
+		return false;
+	}
+	env->CallVoidMethod(st, setSize, w, h);
+	jobject surface = env->NewObject(surfaceClass, surfaceInit, st);
+	if(env->ExceptionCheck() || !surface)
+	{
+		env->ExceptionClear();
+		env->DeleteLocalRef(st);
+		return false;
+	}
+	g.surfaceTexture = env->NewGlobalRef(st);
+	app.videoSurface = env->NewGlobalRef(surface);
+	env->DeleteLocalRef(st);
+	env->DeleteLocalRef(surface);
+	env->DeleteLocalRef(stClass);
+	env->DeleteLocalRef(surfaceClass);
+	jfloatArray matrix = env->NewFloatArray(16);
+	g.matrixArray = (jfloatArray)env->NewGlobalRef(matrix);
+	env->DeleteLocalRef(matrix);
+
+	g.screenSwapchain = createImageSwapchain(app, w, h, false);
+	g.glowSwapchain = createImageSwapchain(app, g.glowW, g.glowH, false);
+	if(g.screenSwapchain == XR_NULL_HANDLE || g.glowSwapchain == XR_NULL_HANDLE
+		|| !enumerateImages(g.screenSwapchain, g.screenImages) || !enumerateImages(g.glowSwapchain, g.glowImages))
+		return false;
+
+	app.videoWidth = w;
+	app.videoHeight = h;
+	app.usingGl = true;
+	LOGI("Video through GL, %dx%d", w, h);
+	return true;
+}
+
+void drawInto(App &app, GLuint target, int w, int h)
+{
+	glBindFramebuffer(GL_FRAMEBUFFER, app.gl.fbo);
+	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target, 0);
+	glViewport(0, 0, w, h);
+	glBindVertexArray(app.gl.vao);
+	glDrawArrays(GL_TRIANGLES, 0, 3);
+}
+
+// Acquires the next image of a swapchain and returns its GL texture, or 0.
+GLuint acquire(XrSwapchain swapchain, const std::vector<XrSwapchainImageOpenGLESKHR> &images)
+{
+	uint32_t index = 0;
+	if(XR_FAILED(xrAcquireSwapchainImage(swapchain, nullptr, &index)))
+		return 0;
+	XrSwapchainImageWaitInfo wait = {XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+	wait.timeout = XR_INFINITE_DURATION;
+	if(XR_FAILED(xrWaitSwapchainImage(swapchain, &wait)) || index >= images.size())
+	{
+		xrReleaseSwapchainImage(swapchain, nullptr);
+		return 0;
+	}
+	return images[index].image;
+}
+
+/**
+ * Latches the newest decoded frame and draws the screen (and, with `glow`, the glow) for this
+ * frame. scaleX/Y: glow size relative to the screen. Returns false when nothing could be drawn.
+ */
+bool renderVideoGl(App &app, JNIEnv *env, bool glow, float scaleX, float scaleY, float strength)
+{
+	auto &g = app.gl;
+	env->CallVoidMethod(g.surfaceTexture, g.updateTexImage);
+	if(env->ExceptionCheck())
+	{
+		env->ExceptionClear();
+		return false;
+	}
+	env->CallVoidMethod(g.surfaceTexture, g.getTransformMatrix, g.matrixArray);
+	env->GetFloatArrayRegion(g.matrixArray, 0, 16, g.texMatrix);
+
+	glDisable(GL_BLEND);
+	glDisable(GL_DEPTH_TEST);
+	glDisable(GL_SCISSOR_TEST);
+	glActiveTexture(GL_TEXTURE0);
+
+	GLuint screen = acquire(g.screenSwapchain, g.screenImages);
+	if(!screen)
+		return false;
+	glUseProgram(g.progScreen);
+	glBindTexture(GL_TEXTURE_EXTERNAL_OES, g.externalTex);
+	glUniform1i(glGetUniformLocation(g.progScreen, "tex"), 0);
+	glUniformMatrix4fv(glGetUniformLocation(g.progScreen, "texMatrix"), 1, GL_FALSE, g.texMatrix);
+	// With the glow behind it, the screen's border melts into it over 1.5% of its size.
+	float aspect = (float)app.videoWidth / (float)app.videoHeight;
+	glUniform2f(glGetUniformLocation(g.progScreen, "feather"), glow ? 0.015f : 0.0f, glow ? 0.015f * aspect : 0.0f);
+	drawInto(app, screen, app.videoWidth, app.videoHeight);
+	xrReleaseSwapchainImage(g.screenSwapchain, nullptr);
+
+	if(glow)
+	{
+		glUseProgram(g.progDownExternal);
+		glUniform1i(glGetUniformLocation(g.progDownExternal, "tex"), 0);
+		glUniformMatrix4fv(glGetUniformLocation(g.progDownExternal, "texMatrix"), 1, GL_FALSE, g.texMatrix);
+		glUniform2f(glGetUniformLocation(g.progDownExternal, "texel"), 1.0f / g.smallW[0], 1.0f / g.smallH[0]);
+		drawInto(app, g.small[0], g.smallW[0], g.smallH[0]);
+
+		glUseProgram(g.progDown);
+		glBindTexture(GL_TEXTURE_EXTERNAL_OES, 0);
+		glBindTexture(GL_TEXTURE_2D, g.small[0]);
+		glUniform1i(glGetUniformLocation(g.progDown, "tex"), 0);
+		glUniform2f(glGetUniformLocation(g.progDown, "texel"), 1.0f / g.smallW[0] * 4.0f, 1.0f / g.smallH[0] * 4.0f);
+		drawInto(app, g.small[1], g.smallW[1], g.smallH[1]);
+
+		GLuint glowImage = acquire(g.glowSwapchain, g.glowImages);
+		if(glowImage)
+		{
+			glUseProgram(g.progGlow);
+			glBindTexture(GL_TEXTURE_2D, g.small[1]);
+			glUniform1i(glGetUniformLocation(g.progGlow, "tex"), 0);
+			glUniform2f(glGetUniformLocation(g.progGlow, "scale"), scaleX, scaleY);
+			glUniform1f(glGetUniformLocation(g.progGlow, "aspect"), aspect);
+			glUniform1f(glGetUniformLocation(g.progGlow, "strength"), strength);
+			drawInto(app, glowImage, g.glowW, g.glowH);
+			xrReleaseSwapchainImage(g.glowSwapchain, nullptr);
+		}
+		glBindTexture(GL_TEXTURE_2D, 0);
+	}
+	glBindTexture(GL_TEXTURE_EXTERNAL_OES, 0);
+	glBindFramebuffer(GL_FRAMEBUFFER, 0);
+	glUseProgram(0);
+	// The compositor reads these images on its own; make sure the GPU is done first.
+	glFlush();
+	return true;
+}
+
 // Creates the Android surface the video decoder writes into, at the size of the stream.
+bool createSurfaceVideoSwapchain(App &app, JNIEnv *env);
+
+/** Video output for the decoder: through GL when the glow is wanted, else straight into a surface swapchain. */
 bool createVideoSwapchain(App &app, JNIEnv *env)
+{
+	if(app.wantGl)
+	{
+		if(createVideoGl(app, env))
+			return true;
+		LOGE("Video through GL failed, using the direct surface");
+		destroyVideoGl(app, env);
+		if(app.videoSurface)
+			env->DeleteGlobalRef(app.videoSurface);
+		app.videoSurface = nullptr;
+		app.wantGl = false;
+	}
+	return createSurfaceVideoSwapchain(app, env);
+}
+
+bool createSurfaceVideoSwapchain(App &app, JNIEnv *env)
 {
 	PFN_xrCreateSwapchainAndroidSurfaceKHR createSurfaceSwapchain = nullptr;
 	xrGetInstanceProcAddr(app.instance, "xrCreateSwapchainAndroidSurfaceKHR", (PFN_xrVoidFunction *)&createSurfaceSwapchain);
@@ -446,6 +851,14 @@ bool createVideoSwapchain(App &app, JNIEnv *env)
 
 void destroyVideoSwapchain(App &app, JNIEnv *env)
 {
+	if(app.usingGl)
+	{
+		destroyVideoGl(app, env);
+		if(app.videoSurface)
+			env->DeleteGlobalRef(app.videoSurface);
+		app.videoSurface = nullptr;
+		return;
+	}
 	if(app.videoSwapchain != XR_NULL_HANDLE)
 		xrDestroySwapchain(app.videoSwapchain);
 	app.videoSwapchain = XR_NULL_HANDLE;
@@ -895,7 +1308,7 @@ void threadMain(App *appPtr)
 		}
 
 		// New stream resolution: Kotlin has already detached the decoder from the old surface.
-		if(app.wantedVideoWidth != app.videoWidth || app.wantedVideoHeight != app.videoHeight)
+		if(app.rebuildVideo.exchange(false) || app.wantedVideoWidth != app.videoWidth || app.wantedVideoHeight != app.videoHeight || app.wantGl != app.usingGl)
 		{
 			destroyVideoSwapchain(app, env);
 			if(createVideoSwapchain(app, env))
@@ -948,11 +1361,14 @@ void threadMain(App *appPtr)
 		void *chain = nullptr;
 		if(app.hasImageLayout) { layout.next = chain; chain = &layout; }
 		if(app.hasLayerSettings) { sharpen.next = chain; chain = &sharpen; }
+		// Through GL the picture is already upright and has no padding rows: no flip.
+		if(app.usingGl)
+			chain = nullptr;
 		XrCompositionLayerCylinderKHR cylinder = {XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR};
 		cylinder.next = chain;
 		cylinder.space = app.localSpace;
 		cylinder.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
-		cylinder.subImage.swapchain = app.videoSwapchain;
+		cylinder.subImage.swapchain = app.usingGl ? app.gl.screenSwapchain : app.videoSwapchain;
 		cylinder.subImage.imageRect.extent.width = app.videoWidth;
 		cylinder.subImage.imageRect.extent.height = app.videoHeight;
 		{
@@ -1002,26 +1418,50 @@ void threadMain(App *appPtr)
 			? (const XrCompositionLayerBaseHeader *)&flatScreen
 			: (const XrCompositionLayerBaseHeader *)&cylinder;
 
-		// Game glow: the same video on a much larger cylinder behind the screen, darkened.
-		XrCompositionLayerImageLayoutFB glowLayout = {XR_TYPE_COMPOSITION_LAYER_IMAGE_LAYOUT_FB};
-		glowLayout.flags = XR_COMPOSITION_LAYER_IMAGE_LAYOUT_VERTICAL_FLIP_BIT_FB;
-		XrCompositionLayerColorScaleBiasKHR glowDim = {XR_TYPE_COMPOSITION_LAYER_COLOR_SCALE_BIAS_KHR};
-		glowDim.colorScale = {ambient, ambient, ambient, 1.0f};
-		glowDim.next = app.hasImageLayout ? &glowLayout : nullptr;
+		// Game glow: the blurred picture continued past the screen's edges, on a larger copy of
+		// the screen's own shape right behind it, so the two line up exactly at the border.
+		bool withGlow = environment == ENV_GLOW && app.usingGl && !app.glowFailed && ambient > 0.005f;
+		float glowScaleX = kGlowScale, glowScaleY = kGlowScale;
 		XrCompositionLayerCylinderKHR glow = {XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR};
-		glow.next = &glowDim;
 		glow.space = app.localSpace;
 		glow.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
-		glow.subImage = cylinder.subImage;
-		glow.pose.orientation = cylinder.pose.orientation;
-		glow.pose.position = {app.screen.pos[0], app.screen.pos[1] + app.screen.height.load(), app.screen.pos[2]};
-		glow.radius = distance + 1.2f;
+		glow.subImage.swapchain = app.gl.glowSwapchain;
+		glow.subImage.imageRect.extent.width = app.gl.glowW;
+		glow.subImage.imageRect.extent.height = app.gl.glowH;
+		glow.pose = cylinder.pose;
+		glow.radius = cylinder.radius;
+		XrCompositionLayerQuad flatGlow = {XR_TYPE_COMPOSITION_LAYER_QUAD};
+		flatGlow.space = app.localSpace;
+		flatGlow.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+		flatGlow.subImage = glow.subImage;
+		flatGlow.pose = flatScreen.pose;
+		flatGlow.size.width = flatScreen.size.width * kGlowScale;
+		flatGlow.size.height = flatScreen.size.height * kGlowScale;
+		if(!flat)
 		{
-			float wide = viewAngle * 2.2f;
-			glow.centralAngle = wide > 5.6f ? 5.6f : wide;
+			float maxAngle = 2.0f * (float)M_PI * 0.95f;
+			glow.centralAngle = cylinder.centralAngle * kGlowScale > maxAngle ? maxAngle : cylinder.centralAngle * kGlowScale;
+			glowScaleX = glow.centralAngle / cylinder.centralAngle;
+			float screenHeight = cylinder.radius * cylinder.centralAngle / aspect;
+			glow.aspectRatio = cylinder.radius * glow.centralAngle / (screenHeight * kGlowScale);
 		}
-		glow.aspectRatio = aspect;
-		bool withGlow = environment == ENV_GLOW && app.hasColorScale && !app.glowFailed && ambient > 0.005f;
+		const XrCompositionLayerBaseHeader *glowLayer = flat
+			? (const XrCompositionLayerBaseHeader *)&flatGlow
+			: (const XrCompositionLayerBaseHeader *)&glow;
+
+		if(app.usingGl)
+		{
+			// Brightness setting 0..1 -> glow strength; the default 0.3 gives a clear but calm glow.
+			float strength = ambient * 2.6f > 1.0f ? 1.0f : ambient * 2.6f;
+			if(!renderVideoGl(app, env, withGlow, glowScaleX, glowScaleY, strength))
+				withGlow = false;
+			if(withGlow)
+			{
+				// The screen's softened border is blended over the glow.
+				cylinder.layerFlags |= XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+				flatScreen.layerFlags |= XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+			}
+		}
 
 		// Real room behind everything, seen through the cameras.
 		XrCompositionLayerPassthroughFB room = {XR_TYPE_COMPOSITION_LAYER_PASSTHROUGH_FB};
@@ -1072,7 +1512,7 @@ void threadMain(App *appPtr)
 		else if(withSurround)
 			layers[layerCount++] = (const XrCompositionLayerBaseHeader *)&surround;
 		else if(withGlow)
-			layers[layerCount++] = (const XrCompositionLayerBaseHeader *)&glow;
+			layers[layerCount++] = glowLayer;
 		layers[layerCount++] = screenLayer;
 		if(app.overlaySwapchain != XR_NULL_HANDLE && app.overlayVisible)
 			layers[layerCount++] = (const XrCompositionLayerBaseHeader *)&overlay;
@@ -1153,12 +1593,13 @@ static bool validVideoSize(jint w, jint h)
 }
 
 JNIEXPORT void JNICALL Java_com_metallic_chiaki_vr_XrBridge_nativeStart(JNIEnv *env, jobject, jobject activity,
-	jobject environment, jint envWidth, jint envHeight, jint videoWidth, jint videoHeight)
+	jobject environment, jint envWidth, jint envHeight, jint videoWidth, jint videoHeight, jboolean useGl)
 {
 	std::lock_guard<std::mutex> lock(g_appLock);
 	if(g_app)
 		return;
 	App *app = new App();
+	app->wantGl = useGl;
 	takeImage(env, environment, envWidth, envHeight, app->envPixels, app->envWidth, app->envHeight);
 	if(validVideoSize(videoWidth, videoHeight))
 	{
@@ -1195,14 +1636,19 @@ JNIEXPORT void JNICALL Java_com_metallic_chiaki_vr_XrBridge_nativeStop(JNIEnv *e
 	delete app;
 }
 
-/** The decoder must already be detached from the old surface. onXrSurface delivers the new one. */
-JNIEXPORT void JNICALL Java_com_metallic_chiaki_vr_XrBridge_nativeSetVideoSize(JNIEnv *, jobject, jint width, jint height)
+/**
+ * New video size, or a switch between the direct surface and the GL path (needed for the glow).
+ * The decoder must already be detached from the old surface. onXrSurface delivers the new one.
+ */
+JNIEXPORT void JNICALL Java_com_metallic_chiaki_vr_XrBridge_nativeSetVideoOutput(JNIEnv *, jobject, jint width, jint height, jboolean useGl)
 {
 	std::lock_guard<std::mutex> lock(g_appLock);
 	if(!g_app || !validVideoSize(width, height))
 		return;
+	g_app->wantGl = useGl;
 	g_app->wantedVideoWidth = width;
 	g_app->wantedVideoHeight = height;
+	g_app->rebuildVideo = true;
 }
 
 /** New picture for the overlay panel (RGBA, top row first). Shows it at once. */

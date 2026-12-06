@@ -35,9 +35,9 @@ object XrBridge
 	}
 
 	external fun nativeStart(activity: VrStreamActivity, environment: java.nio.ByteBuffer?, envWidth: Int, envHeight: Int,
-		videoWidth: Int, videoHeight: Int)
+		videoWidth: Int, videoHeight: Int, useGl: Boolean)
 	external fun nativeStop()
-	external fun nativeSetVideoSize(width: Int, height: Int)
+	external fun nativeSetVideoOutput(width: Int, height: Int, useGl: Boolean)
 	external fun nativeSetOverlay(pixels: java.nio.ByteBuffer, width: Int, height: Int, placement: Int, meters: Float)
 	external fun nativeHideOverlay()
 	external fun nativeHaptic(hand: Int, amplitude: Float, durationMs: Int)
@@ -100,6 +100,8 @@ class VrStreamActivity : Activity()
 	private var reconnectAttempts = 0
 	private var everConnected = false
 	private var reconnectRunnable: Runnable? = null
+	/** Video goes through our own GL path, which the game glow needs. */
+	private var glPipeline = false
 
 	/** The open panel, or null. The help is not a panel, it does not take the controllers. */
 	private var panel: VrPanel? = null
@@ -141,6 +143,7 @@ class VrStreamActivity : Activity()
 			}
 			intent.getStringExtra("environment")?.let { name -> VrEnvironment.values().firstOrNull { it.name.equals(name, true) }?.let { s.environment = it } }
 			applySettings(recenter = intent.hasExtra("mode") || intent.hasExtra("tau"))
+			ensurePipeline()
 			Log.i(TAG, "Setting: $s")
 		}
 	}
@@ -221,8 +224,9 @@ class VrStreamActivity : Activity()
 		}
 
 		val environment = loadEnvironment()
+		glPipeline = settings.environment == VrEnvironment.GLOW
 		XrBridge.nativeStart(this, environment?.first, environment?.second ?: 0, environment?.third ?: 0,
-			connectInfo.videoProfile.width, connectInfo.videoProfile.height)
+			connectInfo.videoProfile.width, connectInfo.videoProfile.height, glPipeline)
 		xrStarted = true
 		applySettings(recenter = true)
 
@@ -366,6 +370,17 @@ class VrStreamActivity : Activity()
 		qualityWhenMenuOpened = null
 		if(before != null && before != settings.quality && !leaving)
 			changeQuality()
+		else
+			ensurePipeline()
+	}
+
+	/** The glow needs the GL path. Switching rebuilds the video surface, so the stream reconnects. */
+	private fun ensurePipeline()
+	{
+		if(leaving || settings.environment != VrEnvironment.GLOW || glPipeline)
+			return
+		glPipeline = true
+		changeQuality()
 	}
 
 	// --- Panels and overlay ---
@@ -547,16 +562,13 @@ class VrStreamActivity : Activity()
 	{
 		stopSession()
 		val newInfo = withQuality(baseConnectInfo)
-		val oldProfile = connectInfo.videoProfile
 		connectInfo = newInfo
 		everConnected = false
 		reconnectAttempts = 0
-		if(newInfo.videoProfile.width != oldProfile.width || newInfo.videoProfile.height != oldProfile.height)
-		{
-			// The decoder is already detached. onXrSurface brings the new surface.
-			surface = null
-			XrBridge.nativeSetVideoSize(newInfo.videoProfile.width, newInfo.videoProfile.height)
-		}
+		// The decoder is already detached. onXrSurface brings the new surface. Always rebuilt here,
+		// because the switch to the GL path for the glow comes this way too.
+		surface = null
+		XrBridge.nativeSetVideoOutput(newInfo.videoProfile.width, newInfo.videoProfile.height, glPipeline)
 		if(panel == null)
 			showMessage(text.qualityChanging, listOf(text.connecting, text.reconnectHint))
 		startSession()
