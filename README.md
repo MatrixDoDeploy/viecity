@@ -55,6 +55,12 @@ It is tuned for **Grand Theft Auto VI** (GTA VI, GTA 6), and it works with every
 - 🔑 **Sign in with PlayStation.** Pairing needs no Account ID lookup and no typing of codes you cannot read in a headset.
 - ⚡ **Quick start.** Once paired, the app connects as soon as it opens.
 - 🆘 **Help where you need it.** Hold the left menu button and a panel under the screen shows every combo.
+- ⚙️ **Settings inside the headset.** Menu + Y opens a panel for screen size, distance, head camera, surroundings, rumble and picture quality. Everything is kept for the next session, no cable needed.
+- 🌌 **Styles in one step.** *Full immersion* (wide screen close to your eyes, following your head), *Cinema*, *Driving* and *In your room*.
+- 🛋️ **Three surroundings.** A dark room, a sunset skyline or your real room through the Quest cameras.
+- 🔍 **1440p on the Quest 3.** A sharper picture from the PS5. If your console does not take it, the app steps back to 1080p by itself.
+- 📶 **Reconnects by itself.** If the Wi-Fi drops, the app tries again a few times and tells you what is going on, right in front of you.
+- 🇧🇷 **English and Portuguese.** In the app and in the headset.
 
 ## 🍹 What it is not
 
@@ -107,7 +113,12 @@ Hold the **left menu button** for everything else. While you hold it, a panel un
 | Right grip | Switch the head camera: follow, peek, off |
 | Left stick | D-pad |
 | Left grip | Create (Share) |
+| Y | ⚙️ VR settings |
 | Left trigger | Leave the stream, back to the console list and the settings |
+
+In the VR settings either stick moves through the list and changes a value, A confirms and B goes back to the game. Changes show at once.
+
+If the PS5 asks for its login PIN, a PIN panel opens in the headset: up and down change a digit, left and right move, A confirms.
 
 ## 👀 Head camera modes
 
@@ -149,8 +160,11 @@ adb shell am broadcast -a com.talentsache.viecity.TUNE --es speed 110 --es dead 
 # head camera mode (follow, peek, off), peek dead zone and full deflection in degrees, follow lag in seconds
 adb shell am broadcast -a com.talentsache.viecity.TUNE --es mode peek --es peekdead 12 --es peekfull 38 --es tau 0.18
 
-# screen: radius in metres, arc in radians, height offset in metres, brightness of the surroundings 0 to 1
-adb shell am broadcast -a com.talentsache.viecity.TUNE --es radius 2.0 --es angle 2.2 --es height 0 --es ambient 0
+# screen: radius in metres, arc in radians, height offset in metres
+adb shell am broadcast -a com.talentsache.viecity.TUNE --es radius 2.0 --es angle 2.2 --es height 0
+
+# surroundings (dark, skyline, room) and their brightness 0 to 1
+adb shell am broadcast -a com.talentsache.viecity.TUNE --es environment room --es ambient 0.6
 
 # play any button sequence: letters are buttons, numbers are milliseconds
 adb shell am broadcast -a com.talentsache.viecity.TUNE --es macro "U:150,_:1800,O:100,_:50,T:80"
@@ -158,7 +172,7 @@ adb shell am broadcast -a com.talentsache.viecity.TUNE --es macro "U:150,_:1800,
 
 Macro letters: `U D L R` d-pad, `X` cross, `O` circle, `S` square, `Y` triangle, `T` touchpad, `P` options, `1` L1, `2` R1, `_` nothing. Letters can be combined, for example `OT:60`.
 
-Setting `ambient` above 0 swaps the black room for a sunset skyline. It is off by default, because black keeps your eyes on the game.
+Only adb can send these values, other apps on the headset cannot. Changed values are kept, like the ones from the VR settings.
 
 ## 🧰 Build
 
@@ -172,16 +186,32 @@ cd viecity/android
 
 The APK lands in `android/app/build/outputs/apk/debug/`. The build covers `arm64-v8a` only, which is what the Quest uses.
 
+Unit tests: `./gradlew testDebugUnitTest`.
+
+### Built by GitHub
+
+The workflow in `.github/workflows/android-quest.yml` builds the APK on GitHub's machines for every push and attaches it to the release of every `v*` tag, with a SHA-256 checksum and a build attestation. To check a download:
+
+```sh
+sha256sum -c viecity-vr.apk.sha256
+gh attestation verify viecity-vr.apk --repo talentsache/viecity
+```
+
+Without signing secrets the APK is debug-signed with a new key on each build, so an update may need an uninstall first. Add `KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`, `KEY_ALIAS` and `KEY_PASSWORD` as repository secrets to sign every build with the same key.
+
 ## 🗺️ Where the Quest code lives
 
 Everything this fork adds is in the Android app:
 
 | File | What it holds |
 |---|---|
-| `android/app/src/main/cpp/viecity-xr.cpp` | OpenXR session, curved screen, help panel, controller and head tracking |
-| `android/app/src/main/java/com/metallic/chiaki/vr/VrInputMapper.kt` | Mapping to the DualSense, head camera modes, button sequences |
-| `android/app/src/main/java/com/metallic/chiaki/vr/VrStreamActivity.kt` | VR stream view and the tuning receiver |
-| `android/app/src/main/java/com/metallic/chiaki/vr/VrHelpPanel.kt` | The help panel under the screen |
+| `android/app/src/main/cpp/viecity-xr.cpp` | OpenXR session, curved screen, overlay panel, surroundings and passthrough, controller and head tracking |
+| `android/app/src/main/java/com/metallic/chiaki/vr/VrInputMapper.kt` | Mapping to the DualSense, head camera modes, button sequences, panel navigation |
+| `android/app/src/main/java/com/metallic/chiaki/vr/VrStreamActivity.kt` | VR stream view, reconnecting, settings menu, the tuning receiver |
+| `android/app/src/main/java/com/metallic/chiaki/vr/VrSettings.kt` | Settings kept between sessions, styles, picture quality |
+| `android/app/src/main/java/com/metallic/chiaki/vr/VrMenu.kt` | Settings menu, PIN entry and messages |
+| `android/app/src/main/java/com/metallic/chiaki/vr/VrOverlay.kt` | Draws the help, the menu and the messages |
+| `android/app/src/main/java/com/metallic/chiaki/vr/VrText.kt` | Texts in the headset, English and Portuguese |
 | `android/app/src/main/java/com/metallic/chiaki/regist/PsnLoginActivity.kt` | Sign in with PlayStation for the Account ID |
 
 The rest of the tree is chiaki-ng as it is upstream, so their fixes can be merged.

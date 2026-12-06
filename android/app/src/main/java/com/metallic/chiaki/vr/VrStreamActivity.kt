@@ -7,18 +7,18 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
-import androidx.core.content.ContextCompat
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import android.view.Surface
 import android.view.WindowManager
-import android.widget.Toast
+import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
 import com.metallic.chiaki.common.LogManager
 import com.metallic.chiaki.common.Preferences
 import com.metallic.chiaki.lib.*
+import kotlin.math.roundToInt
 
 /** Bridge to the OpenXR layer in viecity-xr.cpp. */
 object XrBridge
@@ -28,20 +28,22 @@ object XrBridge
 		System.loadLibrary("viecity-xr")
 	}
 
-	external fun nativeStart(activity: VrStreamActivity, environment: java.nio.ByteBuffer?, width: Int, height: Int,
-		hint: java.nio.ByteBuffer?, hintWidth: Int, hintHeight: Int)
-	external fun nativeShowHint(visible: Boolean)
+	external fun nativeStart(activity: VrStreamActivity, environment: java.nio.ByteBuffer?, envWidth: Int, envHeight: Int,
+		videoWidth: Int, videoHeight: Int)
 	external fun nativeStop()
+	external fun nativeSetVideoSize(width: Int, height: Int)
+	external fun nativeSetOverlay(pixels: java.nio.ByteBuffer, width: Int, height: Int, placement: Int, meters: Float)
+	external fun nativeHideOverlay()
 	external fun nativeHaptic(hand: Int, amplitude: Float, durationMs: Int)
 	external fun nativeRecenter()
 	external fun nativeSetScreen(radius: Float, angle: Float, height: Float)
 	external fun nativeSetFollow(follow: Boolean, tau: Float)
-	external fun nativeSetAmbient(ambient: Float)
+	external fun nativeSetEnvironment(mode: Int, brightness: Float)
 }
 
 /**
  * Stream in VR: screen in the room, Touch controllers as DualSense, head as camera.
- * onXr* is called from the XR thread, not from the main thread.
+ * onXr* is called from the XR thread, everything else runs on the main thread.
  */
 class VrStreamActivity : Activity()
 {
@@ -51,16 +53,55 @@ class VrStreamActivity : Activity()
 		private const val TAG = "VieCityVR"
 		/** Held by the adb shell, not grantable to normal apps. */
 		private const val TUNE_PERMISSION = "android.permission.DUMP"
+		private const val HELP_AT_START_MS = 9000L
+		/** Waits before each new attempt after the connection dropped. */
+		private val RECONNECT_DELAYS_MS = longArrayOf(1500, 3000, 5000, 8000, 12000)
+
+		/** Quit reasons after which trying again can help: network trouble, the console still busy with the old session. */
+		fun isRetriable(reason: QuitReason): Boolean = when(reason.value)
+		{
+			2, 3, 4, 5, 7, 8, 9, 10, 11 -> true
+			else -> false   // stopped, version mismatch, console shut down, registration failed
+		}
+
+		const val QUIT_REMOTE_SHUTDOWN = 12
 	}
 
 	private val mainHandler = Handler(Looper.getMainLooper())
 	private val mapper = VrInputMapper()
+	private lateinit var overlay: VrOverlay
+	private lateinit var settings: VrSettings
+	private val prefs by lazy { getSharedPreferences("viecity_vr", Context.MODE_PRIVATE) }
+	private val text get() = VrText.of(settings.language)
+
+	/** What MainActivity asked for. The VR quality setting is applied on top. */
+	private lateinit var baseConnectInfo: ConnectInfo
+	private lateinit var connectInfo: ConnectInfo
+
+	@Volatile private var session: Session? = null
+	/**
+	 * The XR thread uses the session every frame. Holding this lock while it does, and while the
+	 * session is unpublished, makes sure nothing touches a session that is being disposed.
+	 */
+	private val sessionLock = Any()
+	@Volatile private var surface: Surface? = null
+	private var xrStarted = false
+	private var leaving = false
+	private var reconnectAttempts = 0
+	private var everConnected = false
+	private var reconnectRunnable: Runnable? = null
+
+	/** The open panel, or null. The help is not a panel, it does not take the controllers. */
+	private var panel: VrPanel? = null
+	private var helpVisible = false
+	private var helpHeld = false
 
 	/**
 	 * Tuning values from outside, for adjusting over the cable without a rebuild:
 	 * adb shell am broadcast -a com.talentsache.viecity.TUNE --es macro "U:120,_:900,O:70"
 	 * More fields: speed, dead, min, smooth (head camera), radius, angle, height (screen),
-	 * follow 0/1 and tau (screen follows the head, inertia in seconds), ambient 0 to 1 (ambient light).
+	 * mode follow/peek/off, peekdead, peekfull, tau, ambient 0 to 1, environment dark/skyline/room.
+	 * Changed values are kept, like the ones from the VR menu.
 	 */
 	private val tuneReceiver = object: BroadcastReceiver() {
 		override fun onReceive(context: Context, intent: Intent)
@@ -70,131 +111,411 @@ class VrStreamActivity : Activity()
 				Log.i(TAG, "Button sequence from outside: ${steps.size} steps")
 				mapper.macro.start(steps, System.nanoTime())
 			}
-			val t = mapper.tuning
-			intent.getStringExtra("speed")?.toFloatOrNull()?.let { t.fullStickDegPerSec = it }
-			intent.getStringExtra("dead")?.toFloatOrNull()?.let { t.deadDegPerSec = it }
-			intent.getStringExtra("min")?.toFloatOrNull()?.let { t.minStick = it }
-			intent.getStringExtra("smooth")?.toFloatOrNull()?.let { t.smoothing = it }
-			val radius = intent.getStringExtra("radius")?.toFloatOrNull()
-			val angle = intent.getStringExtra("angle")?.toFloatOrNull()
-			val height = intent.getStringExtra("height")?.toFloatOrNull()
-			if(radius != null || angle != null || height != null)
-			{
-				screenRadius = radius ?: screenRadius
-				screenAngle = angle ?: screenAngle
-				screenHeight = height ?: screenHeight
-				XrBridge.nativeSetScreen(screenRadius, screenAngle, screenHeight)
+			val s = settings
+			intent.getStringExtra("speed")?.toFloatOrNull()?.let { s.headSpeed = it }
+			intent.getStringExtra("dead")?.toFloatOrNull()?.let { s.headDead = it }
+			intent.getStringExtra("min")?.toFloatOrNull()?.let { s.minStick = it }
+			intent.getStringExtra("smooth")?.toFloatOrNull()?.let { s.smoothing = it }
+			intent.getStringExtra("radius")?.toFloatOrNull()?.let { s.screenRadius = it }
+			intent.getStringExtra("angle")?.toFloatOrNull()?.let { s.screenAngle = it }
+			intent.getStringExtra("height")?.toFloatOrNull()?.let { s.screenHeight = it }
+			intent.getStringExtra("tau")?.toFloatOrNull()?.let { s.followTau = it }
+			intent.getStringExtra("mode")?.let { name -> HeadMode.values().firstOrNull { it.name.equals(name, true) }?.let { s.headMode = it } }
+			intent.getStringExtra("peekdead")?.toFloatOrNull()?.let { s.peekDead = it }
+			intent.getStringExtra("peekfull")?.toFloatOrNull()?.let { s.peekFull = it }
+			intent.getStringExtra("ambient")?.toFloatOrNull()?.let {
+				s.environmentBrightness = it
+				if(it > 0f && s.environment == VrEnvironment.DARK)
+					s.environment = VrEnvironment.SKYLINE
 			}
-			intent.getStringExtra("tau")?.toFloatOrNull()?.let {
-				followTau = it
-				XrBridge.nativeSetFollow(t.headMode == HeadMode.FOLLOW, followTau)
-			}
-			intent.getStringExtra("mode")?.let { name ->
-				HeadMode.values().firstOrNull { it.name.equals(name, true) }?.let {
-					t.headMode = it
-					mapper.resetPeekReference()
-					XrBridge.nativeSetFollow(it == HeadMode.FOLLOW, followTau)
-				}
-			}
-			intent.getStringExtra("peekdead")?.toFloatOrNull()?.let { t.peekDeadDeg = it }
-			intent.getStringExtra("peekfull")?.toFloatOrNull()?.let { t.peekFullDeg = it }
-			intent.getStringExtra("ambient")?.toFloatOrNull()?.let { XrBridge.nativeSetAmbient(it) }
-			intent.getStringExtra("follow")?.let { XrBridge.nativeSetFollow(it == "1", followTau) }
-			Log.i(TAG, "Setting: $t screen $screenRadius $screenAngle $screenHeight")
+			intent.getStringExtra("environment")?.let { name -> VrEnvironment.values().firstOrNull { it.name.equals(name, true) }?.let { s.environment = it } }
+			applySettings(recenter = intent.hasExtra("mode") || intent.hasExtra("tau"))
+			Log.i(TAG, "Setting: $s")
 		}
 	}
-	private var screenRadius = 2.0f
-	@Volatile private var screenAngle = 2.2f
-	@Volatile private var screenAngleDirty = false
-	private var screenHeight = 0f
-	private var followTau = 0.18f
-	private val settings by lazy { getSharedPreferences("viecity_vr", Context.MODE_PRIVATE) }
-
-	@Volatile private var session: Session? = null
-	@Volatile private var surface: Surface? = null
-	private var xrStarted = false
 
 	override fun onCreate(savedInstanceState: Bundle?)
 	{
 		super.onCreate(savedInstanceState)
 		window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
-		val connectInfo = IntentCompat.getParcelableExtra(intent, EXTRA_CONNECT_INFO, ConnectInfo::class.java)
-		if(connectInfo == null)
+		val info = IntentCompat.getParcelableExtra(intent, EXTRA_CONNECT_INFO, ConnectInfo::class.java)
+		if(info == null)
 		{
 			finish()
 			return
 		}
+		baseConnectInfo = info
+		settings = VrSettingsStore.load(prefs)
+		overlay = VrOverlay(this)
+		connectInfo = withQuality(baseConnectInfo)
 
-		mapper.onLeave = { mainHandler.post { finish() } }
+		mapper.onLeave = { mainHandler.post { leave() } }
 		mapper.onRecenter = {
 			XrBridge.nativeRecenter()
 			mapper.resetPeekReference()
 		}
-		screenAngle = settings.getFloat("screen_angle", screenAngle)
 		mapper.onZoom = { delta ->
-			// Screen size as an arc, between a small TV and almost the whole field of view.
-			screenAngle = (screenAngle * (1f + delta * 0.6f)).coerceIn(1.0f, 2.9f)
-			XrBridge.nativeSetScreen(screenRadius, screenAngle, screenHeight)
-			// Called every frame while the stick is held, so only remember it here and save once on leaving.
-			screenAngleDirty = true
+			// Screen size as an arc, between a small TV and almost all around the head.
+			mainHandler.post {
+				settings.screenAngle = (settings.screenAngle * (1f + delta * 0.6f)).coerceIn(VrSettings.ANGLE_MIN, VrSettings.ANGLE_MAX)
+				XrBridge.nativeSetScreen(settings.screenRadius, settings.screenAngle, settings.screenHeight)
+			}
 		}
 		mapper.onNotice = { text ->
 			Log.i(TAG, text)
 			XrBridge.nativeHaptic(0, 0.4f, 60)
-			// With the head camera the screen follows the head, without it the screen stays fixed in the room.
-			XrBridge.nativeSetFollow(mapper.tuning.headMode == HeadMode.FOLLOW, followTau)
+			mainHandler.post {
+				// Menu + right grip cycles the head camera. Keep it, and let the screen follow only in follow mode.
+				// Other notices (first person) leave the screen where it is.
+				val mode = mapper.tuning.headMode
+				if(settings.headMode != mode)
+				{
+					settings.headMode = mode
+					XrBridge.nativeSetFollow(mode == HeadMode.FOLLOW, settings.followTau)
+				}
+			}
 		}
-
-		try
-		{
-			val preferences = Preferences(this)
-			val created = Session(connectInfo, LogManager(this).createNewFile().file.absolutePath, preferences.logVerbose)
-			created.eventCallback = this::sessionEvent
-			created.start()
-			session = created
-		}
-		catch(e: CreateError)
-		{
-			Toast.makeText(this, "Could not establish connection: ${e.errorCode}", Toast.LENGTH_LONG).show()
-			finish()
-			return
-		}
+		mapper.onHelp = { visible -> mainHandler.post { helpHeld = visible; refreshOverlay() } }
+		mapper.onOpenMenu = { mainHandler.post { openMenu() } }
+		mapper.onNav = { nav -> mainHandler.post { navigate(nav) } }
 
 		val environment = loadEnvironment()
 		XrBridge.nativeStart(this, environment?.first, environment?.second ?: 0, environment?.third ?: 0,
-			VrHelpPanel.render(this), VrHelpPanel.WIDTH, VrHelpPanel.HEIGHT)
+			connectInfo.videoProfile.width, connectInfo.videoProfile.height)
 		xrStarted = true
+		applySettings(recenter = true)
+
 		// The help shows briefly at start and returns while the menu button is held.
-		mapper.onHelp = { visible -> XrBridge.nativeShowHint(visible) }
-		mainHandler.postDelayed({ if(xrStarted && !mapper.helpHeld) XrBridge.nativeShowHint(false) }, 9000)
-		XrBridge.nativeSetScreen(screenRadius, screenAngle, screenHeight)
+		helpVisible = true
+		refreshOverlay()
+		mainHandler.postDelayed({ helpVisible = false; refreshOverlay() }, HELP_AT_START_MS)
+
 		// Only adb (the shell user holds DUMP) may send tuning values. Without the permission
 		// any other app on the headset could press buttons on the console during the stream.
 		ContextCompat.registerReceiver(this, tuneReceiver, IntentFilter("com.talentsache.viecity.TUNE"),
 			TUNE_PERMISSION, null, ContextCompat.RECEIVER_EXPORTED)
+
+		startSession()
 	}
 
 	override fun onDestroy()
 	{
+		leaving = true
+		mainHandler.removeCallbacksAndMessages(null)
 		// Detach the decoder from the screen first, then tear down the screen.
-		val closing = session
-		session = null
-		closing?.setSurface(null)
+		stopSession()
 		if(xrStarted)
 		{
 			xrStarted = false
 			unregisterReceiver(tuneReceiver)
 			XrBridge.nativeStop()
 		}
-		if(screenAngleDirty)
-			settings.edit().putFloat("screen_angle", screenAngle).apply()
-		closing?.stop()
-		closing?.dispose()
+		if(::settings.isInitialized)
+			VrSettingsStore.save(prefs, settings)
 		super.onDestroy()
 	}
 
-	/** Panorama of the surroundings as RGBA bytes. If missing, the room stays black. */
+	private fun leave()
+	{
+		if(leaving)
+			return
+		leaving = true
+		finish()
+	}
+
+	// --- Settings ---
+
+	private fun withQuality(info: ConnectInfo): ConnectInfo
+	{
+		val profile = settings.quality.apply(info.videoProfile)
+		return if(profile == info.videoProfile) info else info.copy(videoProfile = profile)
+	}
+
+	/** Sends the current settings to the XR layer and the input mapper. */
+	private fun applySettings(recenter: Boolean = false)
+	{
+		settings.clamp()
+		settings.applyTo(mapper.tuning)
+		XrBridge.nativeSetScreen(settings.screenRadius, settings.screenAngle, settings.screenHeight)
+		XrBridge.nativeSetEnvironment(settings.environment.native, settings.environmentBrightness)
+		if(recenter)
+		{
+			// Also places the screen in front of the head once.
+			XrBridge.nativeSetFollow(settings.headMode == HeadMode.FOLLOW, settings.followTau)
+			mapper.resetPeekReference()
+		}
+	}
+
+	private fun buildMenu(): VrMenu
+	{
+		val s = settings
+		fun step(value: Float, delta: Float, dir: Int, min: Float, max: Float) = (value + delta * dir).coerceIn(min, max)
+		fun <T> cycle(values: Array<T>, current: T, dir: Int): T = values[(values.indexOf(current) + dir + values.size) % values.size]
+		var presetIndex = -1
+		val items = listOf(
+			VrMenuItem({ text.style }, { if(presetIndex < 0) text.styleChoose else text.preset(VrPreset.values()[presetIndex]) }, change = { dir ->
+				presetIndex = if(presetIndex < 0) (if(dir > 0) 0 else VrPreset.values().size - 1)
+					else (presetIndex + dir + VrPreset.values().size) % VrPreset.values().size
+				s.applyPreset(VrPreset.values()[presetIndex])
+				applySettings(recenter = true)
+			}),
+			VrMenuItem({ text.screenSize }, { "${s.screenDegrees}°" }, change = { dir ->
+				s.screenAngle = step(s.screenAngle, 0.1f, dir, VrSettings.ANGLE_MIN, VrSettings.ANGLE_MAX); applySettings()
+			}),
+			VrMenuItem({ text.screenDistance }, { String.format("%.1f m", s.screenRadius) }, change = { dir ->
+				s.screenRadius = step(s.screenRadius, 0.1f, dir, VrSettings.RADIUS_MIN, VrSettings.RADIUS_MAX); applySettings()
+			}),
+			VrMenuItem({ text.screenHeight }, { String.format("%+.2f m", s.screenHeight) }, change = { dir ->
+				s.screenHeight = step(s.screenHeight, 0.05f, dir, VrSettings.HEIGHT_MIN, VrSettings.HEIGHT_MAX); applySettings()
+			}),
+			VrMenuItem({ text.headCamera }, { text.headMode(s.headMode) }, change = { dir ->
+				s.headMode = cycle(HeadMode.values(), s.headMode, dir); applySettings(recenter = true)
+			}),
+			VrMenuItem({ text.headSensitivity }, { "${s.sensitivityLevel} / 10" }, change = { dir ->
+				s.headSpeed = VrSettings.speedForLevel(s.sensitivityLevel + dir); applySettings()
+			}),
+			VrMenuItem({ text.screenSmoothness }, { "${(s.followTau * 100).roundToInt()}" }, change = { dir ->
+				s.followTau = step(s.followTau, 0.02f, dir, 0f, 0.6f); applySettings(recenter = true)
+			}),
+			VrMenuItem({ text.handAim }, { if(s.handAim) text.yes else text.no }, change = {
+				s.handAim = !s.handAim; applySettings()
+			}),
+			VrMenuItem({ text.environment }, { text.environment(s.environment) }, change = { dir ->
+				s.environment = cycle(VrEnvironment.values(), s.environment, dir); applySettings()
+			}),
+			VrMenuItem({ text.environmentBrightness }, { "${(s.environmentBrightness * 100).roundToInt()}%" }, change = { dir ->
+				s.environmentBrightness = step(s.environmentBrightness, 0.1f, dir, 0f, 1f); applySettings()
+			}),
+			VrMenuItem({ text.rumble }, { if(s.rumble <= 0.01f) text.off else "${(s.rumble * 100).roundToInt()}%" }, change = { dir ->
+				s.rumble = step(s.rumble, 0.25f, dir, 0f, VrSettings.RUMBLE_MAX)
+				XrBridge.nativeHaptic(0, (0.6f * s.rumble).coerceAtMost(1f), 120)
+				XrBridge.nativeHaptic(1, (0.6f * s.rumble).coerceAtMost(1f), 120)
+			}),
+			VrMenuItem({ text.quality }, { text.quality(s.quality) }, change = { dir ->
+				s.quality = cycle(VrQuality.values(), s.quality, dir)
+			}),
+			VrMenuItem({ text.language }, { text.language(s.language) }, change = { dir ->
+				s.language = cycle(VrLanguage.values(), s.language, dir)
+			}),
+			VrMenuItem({ text.recenter }, select = { mapper.onRecenter?.invoke() }),
+			VrMenuItem({ text.back }, select = {}, closes = true),
+			VrMenuItem({ text.leave }, select = { leave() }, closes = true)
+		)
+		return VrMenu(items)
+	}
+
+	private var qualityWhenMenuOpened: VrQuality? = null
+
+	private fun openMenu()
+	{
+		if(panel != null || leaving)
+			return
+		qualityWhenMenuOpened = settings.quality
+		showPanel(buildMenu())
+	}
+
+	/** Runs when the settings menu closes, however it was closed. */
+	private fun menuClosed()
+	{
+		VrSettingsStore.save(prefs, settings)
+		val before = qualityWhenMenuOpened
+		qualityWhenMenuOpened = null
+		if(before != null && before != settings.quality && !leaving)
+			changeQuality()
+	}
+
+	// --- Panels and overlay ---
+
+	private fun showPanel(p: VrPanel)
+	{
+		val wasMenu = panel is VrMenu
+		panel = p
+		mapper.modal = true
+		if(wasMenu && p !is VrMenu)
+			menuClosed()
+		refreshOverlay()
+	}
+
+	private fun closePanel()
+	{
+		val wasMenu = panel is VrMenu
+		panel = null
+		mapper.modal = false
+		if(wasMenu)
+			menuClosed()
+		refreshOverlay()
+	}
+
+	private fun navigate(nav: Nav)
+	{
+		val p = panel ?: return
+		val keepOpen = p.nav(nav)
+		// The action may already have replaced the panel, e.g. a PIN after a message.
+		if(panel !== p)
+			return
+		if(keepOpen)
+			refreshOverlay()
+		else
+			closePanel()
+	}
+
+	/** Draws whatever should be on top of the game now. Main thread only. */
+	private fun refreshOverlay()
+	{
+		if(!xrStarted)
+			return
+		val t = text
+		val image = when(val p = panel)
+		{
+			is VrMenu -> overlay.menu(p, t)
+			is VrPinEntry -> overlay.pin(p, t)
+			is VrMessage -> overlay.message(p)
+			null -> if(helpVisible || helpHeld) overlay.help(t) else null
+		}
+		if(image == null)
+			XrBridge.nativeHideOverlay()
+		else
+			XrBridge.nativeSetOverlay(image.pixels, image.width, image.height, image.placement, image.meters)
+	}
+
+	private fun showMessage(title: String, body: List<String>, onSelect: (() -> Unit)? = null, onBack: (() -> Unit)? = { leave() })
+	{
+		showPanel(VrMessage(title, body, onSelect, onBack))
+	}
+
+	// --- Session ---
+
+	private fun startSession()
+	{
+		if(leaving || session != null)
+			return
+		try
+		{
+			val created = Session(connectInfo, LogManager(this).createNewFile().file.absolutePath, Preferences(this).logVerbose)
+			created.eventCallback = { event -> sessionEvent(created, event) }
+			created.start()
+			synchronized(sessionLock) {
+				session = created
+				surface?.let { created.setSurface(it) }
+			}
+		}
+		catch(e: CreateError)
+		{
+			session = null
+			Log.e(TAG, "Could not create the session", e)
+			showMessage(text.couldNotStart, listOf(text.reason(e.errorCode.toString()), text.retryOrLeave),
+				onSelect = { reconnectAttempts = 0; startSession() })
+		}
+	}
+
+	private fun stopSession()
+	{
+		reconnectRunnable?.let { mainHandler.removeCallbacks(it) }
+		reconnectRunnable = null
+		val closing = synchronized(sessionLock) {
+			val current = session ?: return
+			session = null
+			current
+		}
+		closing.setSurface(null)
+		closing.stop()
+		closing.dispose()
+	}
+
+	/** Runs on the session thread. Only rumble is handled here, the rest moves to the main thread. */
+	private fun sessionEvent(source: Session, event: Event)
+	{
+		if(event is RumbleEvent)
+		{
+			if(session !== source)
+				return
+			val strength = settings.rumble
+			XrBridge.nativeHaptic(0, (event.left.toInt() / 255f * strength).coerceAtMost(1f), 250)
+			XrBridge.nativeHaptic(1, (event.right.toInt() / 255f * strength).coerceAtMost(1f), 250)
+			return
+		}
+		mainHandler.post {
+			// Events of a session that was already replaced are old news.
+			if(session === source && !leaving)
+				handleEvent(event)
+		}
+	}
+
+	private fun handleEvent(event: Event)
+	{
+		when(event)
+		{
+			is ConnectedEvent ->
+			{
+				Log.i(TAG, "Connected")
+				reconnectAttempts = 0
+				everConnected = true
+				if(panel is VrMessage)
+					closePanel()
+			}
+			is LoginPinRequestEvent -> showPanel(VrPinEntry(wrong = event.pinIncorrect,
+				onDone = { pin -> session?.setLoginPin(pin) },
+				onCancel = { leave() }))
+			is QuitEvent ->
+			{
+				Log.i(TAG, "Stream ended: ${event.reason} ${event.reasonString ?: ""}")
+				stopSession()
+				connectionEnded(event)
+			}
+			else -> {}
+		}
+	}
+
+	private fun connectionEnded(event: QuitEvent)
+	{
+		val t = text
+		// 1440p is new and not every console takes it. If it never worked, step down by itself.
+		if(!everConnected && settings.quality == VrQuality.Q1440)
+		{
+			settings.quality = VrQuality.Q1080
+			VrSettingsStore.save(prefs, settings)
+			showMessage(t.qualityChanging, listOf(t.qualityFallback, t.reconnectHint))
+			changeQuality()
+			return
+		}
+		if(isRetriable(event.reason) && reconnectAttempts < RECONNECT_DELAYS_MS.size)
+		{
+			val delay = RECONNECT_DELAYS_MS[reconnectAttempts]
+			reconnectAttempts++
+			showMessage(t.connectionLost, listOf(t.reconnecting(reconnectAttempts, RECONNECT_DELAYS_MS.size), t.reconnectHint))
+			val retry = Runnable { reconnectRunnable = null; startSession() }
+			reconnectRunnable = retry
+			mainHandler.postDelayed(retry, delay)
+			return
+		}
+		val detail = if(event.reason.value == QUIT_REMOTE_SHUTDOWN) t.consoleOff
+			else t.reason(event.reasonString ?: event.reason.toString())
+		showMessage(t.streamEnded, listOf(detail, t.retryOrLeave),
+			onSelect = { reconnectAttempts = 0; startSession() })
+	}
+
+	/** New resolution: stop the stream, rebuild the video surface at the new size, connect again. */
+	private fun changeQuality()
+	{
+		stopSession()
+		val newInfo = withQuality(baseConnectInfo)
+		val oldProfile = connectInfo.videoProfile
+		connectInfo = newInfo
+		everConnected = false
+		reconnectAttempts = 0
+		if(newInfo.videoProfile.width != oldProfile.width || newInfo.videoProfile.height != oldProfile.height)
+		{
+			// The decoder is already detached. onXrSurface brings the new surface.
+			surface = null
+			XrBridge.nativeSetVideoSize(newInfo.videoProfile.width, newInfo.videoProfile.height)
+		}
+		if(panel == null)
+			showMessage(text.qualityChanging, listOf(text.connecting, text.reconnectHint))
+		startSession()
+	}
+
+	/** Panorama of the surroundings as RGBA bytes. If missing, the sunset is not offered. */
 	private fun loadEnvironment(): Triple<java.nio.ByteBuffer, Int, Int>? = try
 	{
 		val bitmap = assets.open("environment.jpg").use { android.graphics.BitmapFactory.decodeStream(it) }
@@ -210,44 +531,27 @@ class VrStreamActivity : Activity()
 		null
 	}
 
-	private fun sessionEvent(event: Event)
-	{
-		when(event)
-		{
-			is RumbleEvent ->
-			{
-				XrBridge.nativeHaptic(0, event.left.toInt() / 255f, 250)
-				XrBridge.nativeHaptic(1, event.right.toInt() / 255f, 250)
-			}
-			is QuitEvent ->
-			{
-				Log.i(TAG, "Stream ended: ${event.reason} ${event.reasonString ?: ""}")
-				mainHandler.post { finish() }
-			}
-			is LoginPinRequestEvent -> Log.w(TAG, "The PS5 requires a login PIN. Please connect in the 2D view first.")
-			else -> {}
-		}
-	}
-
 	// --- Calls from the XR thread ---
 
 	@Suppress("unused")
 	fun onXrSurface(surface: Surface)
 	{
-		this.surface = surface
-		session?.setSurface(surface)
+		synchronized(sessionLock) {
+			this.surface = surface
+			session?.setSurface(surface)
+		}
 	}
 
 	@Suppress("unused")
 	fun onXrFrame(values: FloatArray)
 	{
 		val state = mapper.map(XrFrame(values), System.nanoTime())
-		session?.setControllerState(state)
+		synchronized(sessionLock) { session?.setControllerState(state) }
 	}
 
 	@Suppress("unused")
 	fun onXrExit()
 	{
-		mainHandler.post { if(!isFinishing) finish() }
+		mainHandler.post { if(!isFinishing) leave() }
 	}
 }

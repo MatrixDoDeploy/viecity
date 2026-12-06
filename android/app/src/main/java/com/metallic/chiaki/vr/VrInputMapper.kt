@@ -101,6 +101,10 @@ data class VrTuning(
  *  Menu held + r. grip    -> switch head camera: follow, peek, off
  *  Menu held + l. grip    -> Share (Create)
  *  Menu held + l. trigger -> leave stream, back to the list and settings
+ *  Menu held + Y          -> VR settings menu
+ *
+ * While a panel (menu, PIN, message) is open the game gets a neutral controller
+ * and the sticks, A and B navigate the panel instead.
  *
  * The menu button sits under the left thumb, so all
  * combinations are on the right hand or on the fingers of the left.
@@ -111,7 +115,23 @@ class VrInputMapper(val tuning: VrTuning = VrTuning())
 	{
 		/** Holding the menu button longer than this shows the help instead of pressing Options. */
 		private const val HELP_HOLD_NS = 350_000_000L
+		/** Stick deflection that counts as a direction in a panel, and the key repeat timing. */
+		private const val NAV_THRESHOLD = 0.6f
+		private const val NAV_FIRST_REPEAT_NS = 420_000_000L
+		private const val NAV_REPEAT_NS = 130_000_000L
 	}
+
+	/** True while a panel is open. Set from the main thread, read on the XR thread. */
+	@Volatile var modal = false
+	/** Navigation in an open panel. Called on the XR thread. */
+	var onNav: ((Nav) -> Unit)? = null
+	/** Menu + Y: open the VR settings. Called on the XR thread. */
+	var onOpenMenu: (() -> Unit)? = null
+
+	private var navDirection: Nav? = null
+	private var navNextNs = 0L
+	/** After a panel closes, the game only gets input again once every button was let go. */
+	private var suppressUntilRelease = false
 
 	var onRecenter: (() -> Unit)? = null
 	var onNotice: ((String) -> Unit)? = null
@@ -150,6 +170,23 @@ class VrInputMapper(val tuning: VrTuning = VrTuning())
 		val menu = frame.pressed(XrFrame.BTN_MENU)
 		val justPressed = frame.buttons and lastButtons.inv()
 		lastButtons = frame.buttons
+
+		if(modal)
+			return mapModal(frame, menu, justPressed, nowNs)
+		if(suppressUntilRelease)
+		{
+			val anythingHeld = frame.buttons != 0 || frame.leftTrigger > 0.2f || frame.rightTrigger > 0.2f
+				|| frame.leftGrip > 0.2f || frame.rightGrip > 0.2f
+			if(anythingHeld)
+			{
+				menuWasDown = menu
+				return ControllerState()
+			}
+			suppressUntilRelease = false
+			lastHead = null
+			lastHand = null
+			peekReference = null
+		}
 
 		if(menu && !menuWasDown)
 		{
@@ -220,6 +257,11 @@ class VrInputMapper(val tuning: VrTuning = VrTuning())
 				onNotice?.invoke("Trying first person")
 				menuUsedAsModifier = true
 			}
+			if(justPressed and XrFrame.BTN_Y != 0)
+			{
+				menuUsedAsModifier = true
+				onOpenMenu?.invoke()
+			}
 		}
 		else
 		{
@@ -253,6 +295,58 @@ class VrInputMapper(val tuning: VrTuning = VrTuning())
 		state.rightX = stick((if(menu) 0f else frame.rightX) + lookX)
 		state.rightY = stick((if(menu) 0f else -frame.rightY) + lookY)
 		return state
+	}
+
+	/** A panel is open: nothing reaches the game, the controllers navigate the panel. */
+	private fun mapModal(frame: XrFrame, menu: Boolean, justPressed: Int, nowNs: Long): ControllerState
+	{
+		suppressUntilRelease = true
+		// The menu button closes the panel on press. Its release must not count as Options later.
+		if(menu && !menuWasDown)
+			onNav?.invoke(Nav.BACK)
+		menuWasDown = menu
+		menuUsedAsModifier = true
+		optionsUntilNs = 0L
+		if(helpHeld)
+		{
+			helpHeld = false
+			onHelp?.invoke(false)
+		}
+		if(justPressed and XrFrame.BTN_A != 0)
+			onNav?.invoke(Nav.SELECT)
+		if(justPressed and (XrFrame.BTN_B or XrFrame.BTN_Y) != 0)
+			onNav?.invoke(Nav.BACK)
+
+		// Either stick moves through the panel, with key repeat while held.
+		val x = if(abs(frame.leftX) >= abs(frame.rightX)) frame.leftX else frame.rightX
+		val y = if(abs(frame.leftY) >= abs(frame.rightY)) frame.leftY else frame.rightY
+		val direction = when
+		{
+			abs(y) > NAV_THRESHOLD && abs(y) >= abs(x) -> if(y > 0) Nav.UP else Nav.DOWN
+			abs(x) > NAV_THRESHOLD -> if(x > 0) Nav.RIGHT else Nav.LEFT
+			else -> null
+		}
+		if(direction == null)
+			navDirection = null
+		else if(direction != navDirection)
+		{
+			navDirection = direction
+			navNextNs = nowNs + NAV_FIRST_REPEAT_NS
+			onNav?.invoke(direction)
+		}
+		else if(nowNs >= navNextNs)
+		{
+			navNextNs = nowNs + NAV_REPEAT_NS
+			onNav?.invoke(direction)
+		}
+
+		// The head camera starts fresh when the panel closes, without a jump.
+		lastHead = null
+		lastHand = null
+		rateX = 0f
+		rateY = 0f
+		peekReference = null
+		return ControllerState()
 	}
 
 	/** Rotation of head or hand as deflection of the right stick. */

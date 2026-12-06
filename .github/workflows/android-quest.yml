@@ -1,0 +1,101 @@
+# Builds the Quest APK from source on GitHub's machines, runs the unit tests and
+# publishes a SHA-256 checksum and a build attestation, so anyone can check that a
+# downloaded APK really comes from this code:
+#   sha256sum -c viecity-vr.apk.sha256
+#   gh attestation verify viecity-vr.apk --repo OWNER/REPO
+name: Android (Quest)
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write        # attach the APK to the release of a v* tag
+  id-token: write        # sign the build attestation
+  attestations: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler python3-protobuf
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;27.1.12297006" "cmake;3.22.1" > /dev/null
+
+      # Optional: with these repository secrets every build is signed with the same key,
+      # so new versions install over old ones. Without them the APK is debug-signed.
+      - name: Signing key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+            {
+              echo "chiakiKeystore=$RUNNER_TEMP/release.keystore"
+              echo "chiakiKeystorePW=$KEYSTORE_PASSWORD"
+              echo "chiakiKeyAlias=$KEY_ALIAS"
+              echo "chiakiKeyPW=$KEY_PASSWORD"
+            } >> android/local.properties
+            echo "SIGNED=1" >> "$GITHUB_ENV"
+          fi
+
+      - name: Unit tests
+        working-directory: android
+        run: ./gradlew --no-daemon testDebugUnitTest
+
+      - name: Build APK
+        working-directory: android
+        run: |
+          if [ "$SIGNED" = "1" ]; then
+            ./gradlew --no-daemon assembleRelease
+          else
+            ./gradlew --no-daemon assembleDebug
+          fi
+
+      - name: APK and checksum
+        run: |
+          mkdir dist
+          if [ "$SIGNED" = "1" ]; then
+            cp android/app/build/outputs/apk/release/app-release.apk dist/viecity-vr.apk
+          else
+            cp android/app/build/outputs/apk/debug/app-debug.apk dist/viecity-vr.apk
+          fi
+          cd dist
+          sha256sum viecity-vr.apk | tee viecity-vr.apk.sha256
+
+      - uses: actions/attest-build-provenance@v2
+        if: github.event_name != 'pull_request'
+        with:
+          subject-path: dist/viecity-vr.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: viecity-vr
+          path: dist/
+
+      - name: Attach to the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          notes="Built by GitHub Actions from commit $GITHUB_SHA. Check the download with viecity-vr.apk.sha256 or: gh attestation verify viecity-vr.apk --repo $GITHUB_REPOSITORY"
+          gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --notes "$notes" \
+            || gh release upload "$GITHUB_REF_NAME" dist/* --clobber
