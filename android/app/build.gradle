@@ -77,6 +77,15 @@ android {
 
     signingConfigs {
         release
+        // A fixed debug key, so every build from GitHub Actions installs over the previous one
+        // instead of asking for an uninstall (which wipes the console pairing).
+        // It is a test key and is public; use the release secrets for builds you hand out.
+        debug {
+            storeFile file("viecity-debug.keystore")
+            storePassword "android"
+            keyAlias "androiddebugkey"
+            keyPassword "android"
+        }
     }
 
     buildTypes {
