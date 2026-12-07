@@ -66,10 +66,10 @@ enum { ENV_DARK = 0, ENV_SKYLINE = 1, ENV_ROOM = 2, ENV_GLOW = 3, ENV_IMMERSIVE 
 // while the edges are drawn together a little (tanh), and a glow that fills the rest of the view.
 // Kept moderate so the corners (minimap and health bottom left, wanted level top right)
 // stay inside the view and are only lightly compressed, still easy to read.
-const float kImmersiveAngle = 1.15f;    // screen width relative to the size setting
-const float kImmersiveTaller = 1.05f;   // screen height gain over 16:9
-const float kImmersiveWarpX = 0.35f;    // edge compression, horizontal and vertical
-const float kImmersiveWarpY = 0.3f;
+const float kImmersiveAngle = 1.08f;    // screen width relative to the size setting
+const float kImmersiveTaller = 1.0f;    // screen height gain over 16:9
+const float kImmersiveWarpX = 0.25f;    // edge compression, horizontal and vertical
+const float kImmersiveWarpY = 0.15f;
 const float kImmersiveGlowY = 3.5f;     // the glow reaches far above and below the screen
 const float kImmersiveGlowFloor = 0.5f; // the glow never fades below half its strength
 
