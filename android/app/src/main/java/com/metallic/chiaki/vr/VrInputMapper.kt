@@ -194,7 +194,8 @@ class VrInputMapper(val tuning: VrTuning = VrTuning())
 			menuDownNs = nowNs
 		}
 		// A short press is Options, only holding brings up the help.
-		val help = menu && nowNs - menuDownNs > HELP_HOLD_NS
+		// Once the button is used for a combination (D-pad on the map, phone...) the help stays away.
+		val help = menu && !menuUsedAsModifier && nowNs - menuDownNs > HELP_HOLD_NS
 		if(help != helpHeld)
 		{
 			helpHeld = help
