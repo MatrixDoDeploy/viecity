@@ -60,7 +60,16 @@ const int kDefaultVideoHeight = 1080;
 // Surroundings around the screen
 // GLOW shows the game itself again, enlarged and dimmed behind the screen, so its colours
 // fill the view instead of black.
-enum { ENV_DARK = 0, ENV_SKYLINE = 1, ENV_ROOM = 2, ENV_GLOW = 3 };
+enum { ENV_DARK = 0, ENV_SKYLINE = 1, ENV_ROOM = 2, ENV_GLOW = 3, ENV_IMMERSIVE = 4 };
+
+// Full immersion: a larger, slightly taller screen whose centre keeps the game's proportions
+// while the edges are drawn together (tanh), and a glow that fills the rest of the view.
+const float kImmersiveAngle = 1.3f;     // screen width relative to the size setting
+const float kImmersiveTaller = 1.13f;   // screen height gain over 16:9
+const float kImmersiveWarpX = 0.8f;     // edge compression, horizontal and vertical
+const float kImmersiveWarpY = 1.1f;
+const float kImmersiveGlowY = 3.5f;     // the glow reaches far above and below the screen
+const float kImmersiveGlowFloor = 0.5f; // the glow never fades below half its strength
 
 // Where the overlay panel (help, menu, messages) hangs, relative to the screen
 enum { OVERLAY_BELOW = 0, OVERLAY_CENTER = 1 };
@@ -466,11 +475,15 @@ precision mediump float;
 uniform samplerExternalOES tex;
 uniform mat4 texMatrix;
 uniform vec2 feather;
+uniform vec2 warp;   // tanh edge compression per axis, 0 = none
 in vec2 uv;
 out vec4 color;
+float bend(float t, float k) { return k > 0.001 ? tanh(k * t) / tanh(k) : t; }
 void main()
 {
-	vec3 c = texture(tex, (texMatrix * vec4(uv, 0.0, 1.0)).xy).rgb;
+	vec2 t = uv * 2.0 - 1.0;
+	vec2 s = vec2(bend(t.x, warp.x), bend(t.y, warp.y)) * 0.5 + 0.5;
+	vec3 c = texture(tex, (texMatrix * vec4(s, 0.0, 1.0)).xy).rgb;
 	vec2 e = min(uv, 1.0 - uv);
 	float a = feather.x > 0.0 ? smoothstep(0.0, feather.x, e.x) * smoothstep(0.0, feather.y, e.y) : 1.0;
 	color = vec4(pow(c, vec3(2.2)) * a, a);
@@ -519,15 +532,21 @@ uniform sampler2D tex;
 uniform vec2 scale;      // glow size / screen size
 uniform float aspect;    // screen width / height
 uniform float strength;
+uniform vec2 warp;       // same edge compression as the screen, so rows and columns line up
+uniform float floorFade; // how much of the glow is left far from the screen
 in vec2 uv;
 out vec4 color;
+float bend(float t, float k) { return k > 0.001 ? tanh(k * clamp(t, -1.0, 1.0)) / tanh(k) : clamp(t, -1.0, 1.0); }
 void main()
 {
 	vec2 v = (uv - 0.5) * scale + 0.5;
 	vec2 outside = max(abs(v - 0.5) - 0.5, 0.0);
 	float d = length(outside * vec2(aspect, 1.0));   // in screen heights
 	float fade = 1.0 - smoothstep(0.0, 0.85, d);
-	vec3 c = texture(tex, clamp(v, 0.0, 1.0)).rgb * fade * fade * strength;
+	fade = mix(floorFade, 1.0, fade * fade);
+	vec2 t = v * 2.0 - 1.0;
+	vec2 s = vec2(bend(t.x, warp.x), bend(t.y, warp.y)) * 0.5 + 0.5;
+	vec3 c = texture(tex, s).rgb * fade * strength;
 	color = vec4(pow(c, vec3(2.2)), 1.0);
 }
 )";
@@ -738,8 +757,10 @@ GLuint acquire(XrSwapchain swapchain, const std::vector<XrSwapchainImageOpenGLES
  * Latches the newest decoded frame and draws the screen (and, with `glow`, the glow) for this
  * frame. scaleX/Y: glow size relative to the screen. Returns false when nothing could be drawn.
  */
-bool renderVideoGl(App &app, JNIEnv *env, bool glow, float scaleX, float scaleY, float strength)
+bool renderVideoGl(App &app, JNIEnv *env, bool glow, float scaleX, float scaleY, float strength,
+	bool immersive)
 {
+	float warpX = immersive ? kImmersiveWarpX : 0.0f, warpY = immersive ? kImmersiveWarpY : 0.0f;
 	auto &g = app.gl;
 	env->CallVoidMethod(g.surfaceTexture, g.updateTexImage);
 	if(env->ExceptionCheck())
@@ -765,6 +786,7 @@ bool renderVideoGl(App &app, JNIEnv *env, bool glow, float scaleX, float scaleY,
 	// With the glow behind it, the screen's border melts into it over 1.5% of its size.
 	float aspect = (float)app.videoWidth / (float)app.videoHeight;
 	glUniform2f(glGetUniformLocation(g.progScreen, "feather"), glow ? 0.015f : 0.0f, glow ? 0.015f * aspect : 0.0f);
+	glUniform2f(glGetUniformLocation(g.progScreen, "warp"), warpX, warpY);
 	drawInto(app, screen, app.videoWidth, app.videoHeight);
 	xrReleaseSwapchainImage(g.screenSwapchain, nullptr);
 
@@ -792,6 +814,8 @@ bool renderVideoGl(App &app, JNIEnv *env, bool glow, float scaleX, float scaleY,
 			glUniform2f(glGetUniformLocation(g.progGlow, "scale"), scaleX, scaleY);
 			glUniform1f(glGetUniformLocation(g.progGlow, "aspect"), aspect);
 			glUniform1f(glGetUniformLocation(g.progGlow, "strength"), strength);
+			glUniform2f(glGetUniformLocation(g.progGlow, "warp"), warpX, warpY);
+			glUniform1f(glGetUniformLocation(g.progGlow, "floorFade"), immersive ? kImmersiveGlowFloor : 0.0f);
 			drawInto(app, glowImage, g.glowW, g.glowH);
 			xrReleaseSwapchainImage(g.glowSwapchain, nullptr);
 		}
@@ -1384,6 +1408,12 @@ void threadMain(App *appPtr)
 		float viewAngle = app.screen.angle.load();
 		float curve = app.screen.curve.load();
 		float aspect = (float)app.videoWidth / (float)app.videoHeight;
+		bool immersive = environment == ENV_IMMERSIVE && app.usingGl;
+		if(immersive)
+		{
+			viewAngle = viewAngle * kImmersiveAngle > 2.4f ? 2.4f : viewAngle * kImmersiveAngle;
+			aspect /= kImmersiveTaller;
+		}
 		bool flat = curve < 0.05f;
 		if(!flat)
 		{
@@ -1420,8 +1450,9 @@ void threadMain(App *appPtr)
 
 		// Game glow: the blurred picture continued past the screen's edges, on a larger copy of
 		// the screen's own shape right behind it, so the two line up exactly at the border.
-		bool withGlow = environment == ENV_GLOW && app.usingGl && !app.glowFailed && ambient > 0.005f;
-		float glowScaleX = kGlowScale, glowScaleY = kGlowScale;
+		bool withGlow = (environment == ENV_GLOW || immersive) && app.usingGl && !app.glowFailed && ambient > 0.005f;
+		float glowScaleY = immersive ? kImmersiveGlowY : kGlowScale;
+		float glowScaleX = kGlowScale;
 		XrCompositionLayerCylinderKHR glow = {XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR};
 		glow.space = app.localSpace;
 		glow.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
@@ -1436,14 +1467,14 @@ void threadMain(App *appPtr)
 		flatGlow.subImage = glow.subImage;
 		flatGlow.pose = flatScreen.pose;
 		flatGlow.size.width = flatScreen.size.width * kGlowScale;
-		flatGlow.size.height = flatScreen.size.height * kGlowScale;
+		flatGlow.size.height = flatScreen.size.height * glowScaleY;
 		if(!flat)
 		{
 			float maxAngle = 2.0f * (float)M_PI * 0.95f;
 			glow.centralAngle = cylinder.centralAngle * kGlowScale > maxAngle ? maxAngle : cylinder.centralAngle * kGlowScale;
 			glowScaleX = glow.centralAngle / cylinder.centralAngle;
 			float screenHeight = cylinder.radius * cylinder.centralAngle / aspect;
-			glow.aspectRatio = cylinder.radius * glow.centralAngle / (screenHeight * kGlowScale);
+			glow.aspectRatio = cylinder.radius * glow.centralAngle / (screenHeight * glowScaleY);
 		}
 		const XrCompositionLayerBaseHeader *glowLayer = flat
 			? (const XrCompositionLayerBaseHeader *)&flatGlow
@@ -1453,7 +1484,7 @@ void threadMain(App *appPtr)
 		{
 			// Brightness setting 0..1 -> glow strength; the default 0.3 gives a clear but calm glow.
 			float strength = ambient * 2.6f > 1.0f ? 1.0f : ambient * 2.6f;
-			if(!renderVideoGl(app, env, withGlow, glowScaleX, glowScaleY, strength))
+			if(!renderVideoGl(app, env, withGlow, glowScaleX, glowScaleY, strength, immersive))
 				withGlow = false;
 			if(withGlow)
 			{
@@ -1718,7 +1749,7 @@ JNIEXPORT void JNICALL Java_com_metallic_chiaki_vr_XrBridge_nativeSetEnvironment
 	std::lock_guard<std::mutex> lock(g_appLock);
 	if(!g_app)
 		return;
-	g_app->screen.environment = (mode >= ENV_DARK && mode <= ENV_GLOW) ? (int)mode : ENV_DARK;
+	g_app->screen.environment = (mode >= ENV_DARK && mode <= ENV_IMMERSIVE) ? (int)mode : ENV_DARK;
 	g_app->screen.ambient = brightness < 0.0f ? 0.0f : (brightness > 1.0f ? 1.0f : brightness);
 }
 

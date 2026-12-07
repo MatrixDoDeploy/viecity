@@ -79,6 +79,7 @@ class VrText private constructor(val portuguese: Boolean)
 	fun environment(e: VrEnvironment) = when(e)
 	{
 		VrEnvironment.DARK -> t("Escuro", "Dark")
+		VrEnvironment.IMMERSIVE -> t("Imersão total", "Full immersion")
 		VrEnvironment.GLOW -> t("Reflexo do jogo", "Game glow")
 		VrEnvironment.SKYLINE -> t("Pôr do sol", "Sunset")
 		VrEnvironment.ROOM -> t("Seu quarto", "Your room")

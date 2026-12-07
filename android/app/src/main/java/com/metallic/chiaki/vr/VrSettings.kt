@@ -8,7 +8,13 @@ import com.metallic.chiaki.lib.ConnectVideoProfile
 import kotlin.math.roundToInt
 
 /** What is around the screen. The number is what viecity-xr.cpp expects. */
-enum class VrEnvironment(val native: Int) { DARK(0), GLOW(3), SKYLINE(1), ROOM(2) }
+enum class VrEnvironment(val native: Int)
+{
+	DARK(0), IMMERSIVE(4), GLOW(3), SKYLINE(1), ROOM(2);
+
+	/** Drawn through our own shaders, which the decoder output has to go through first. */
+	val usesGl get() = this == GLOW || this == IMMERSIVE
+}
 
 /** Stream resolution chosen inside the headset. AUTO keeps what the app settings say. */
 enum class VrQuality(val width: Int, val height: Int, val bitrate: Int)
@@ -57,7 +63,7 @@ data class VrSettings(
 	/** 0 flat, 1 bent all around the head. A gentle curve keeps the edges from bending away. */
 	var screenCurve: Float = 1.0f,
 	/** The game's own colours, enlarged and dimmed around the screen, instead of black. */
-	var environment: VrEnvironment = VrEnvironment.GLOW,
+	var environment: VrEnvironment = VrEnvironment.IMMERSIVE,
 	/** Brightness of the glow or the sunset, or how much of the real room shows, 0 to 1. */
 	var environmentBrightness: Float = 0.3f,
 	/** Rumble strength, 0 = off, 1 = as the console sends it. */
@@ -91,14 +97,14 @@ data class VrSettings(
 			{
 				screenAngle = 1.26f; screenRadius = 2.0f; screenHeight = 0f; screenCurve = 1.0f
 				headMode = HeadMode.FOLLOW; followTau = 0.14f
-				environment = VrEnvironment.GLOW; environmentBrightness = 0.3f
+				environment = VrEnvironment.IMMERSIVE; environmentBrightness = 0.3f
 				rumble = 1.2f
 			}
 			VrPreset.FULL ->
 			{
 				screenAngle = 1.6f; screenRadius = 1.9f; screenHeight = 0f; screenCurve = 1.0f
 				headMode = HeadMode.FOLLOW; followTau = 0.14f
-				environment = VrEnvironment.GLOW; environmentBrightness = 0.3f
+				environment = VrEnvironment.IMMERSIVE; environmentBrightness = 0.3f
 				rumble = 1.2f
 			}
 			VrPreset.CINEMA ->
@@ -157,7 +163,7 @@ object VrSettingsStore
 {
 	/** 2: the screen got a curve setting and smaller defaults, older screen sizes are reset. */
 	/** 4: the screen became smaller and rounder, so the HUD in the corners stays in view. */
-	private const val VERSION = 5
+	private const val VERSION = 6
 
 	fun load(prefs: SharedPreferences): VrSettings
 	{
@@ -194,6 +200,9 @@ object VrSettingsStore
 		}
 		s.environment = enumOr(prefs.getString("environment", null), s.environment)
 		s.environmentBrightness = prefs.getFloat("environment_brightness", s.environmentBrightness)
+		// Version 6 brought full immersion; whoever had the glow moves up to it.
+		if(version < 6 && s.environment == VrEnvironment.GLOW)
+			s.environment = VrEnvironment.IMMERSIVE
 		s.rumble = prefs.getFloat("rumble", s.rumble)
 		s.quality = enumOr(prefs.getString("quality", null), s.quality)
 		s.language = enumOr(prefs.getString("language", null), s.language)

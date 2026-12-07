@@ -225,7 +225,7 @@ class VrStreamActivity : Activity()
 		}
 
 		val environment = loadEnvironment()
-		glPipeline = settings.environment == VrEnvironment.GLOW
+		glPipeline = settings.environment.usesGl
 		XrBridge.nativeStart(this, environment?.first, environment?.second ?: 0, environment?.third ?: 0,
 			connectInfo.videoProfile.width, connectInfo.videoProfile.height, glPipeline)
 		xrStarted = true
@@ -390,7 +390,7 @@ class VrStreamActivity : Activity()
 	/** The glow needs the GL path. Switching rebuilds the video surface, so the stream reconnects. */
 	private fun ensurePipeline()
 	{
-		if(leaving || settings.environment != VrEnvironment.GLOW || glPipeline)
+		if(leaving || !settings.environment.usesGl || glPipeline)
 			return
 		glPipeline = true
 		changeQuality()
