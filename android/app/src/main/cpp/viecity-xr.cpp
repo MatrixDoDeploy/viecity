@@ -473,7 +473,9 @@ void main()
 // made linear first. The last few percent towards the edge fade out over the glow.
 const char *kScreenShader = R"(#version 300 es
 #extension GL_OES_EGL_image_external_essl3 : require
-precision mediump float;
+// highp: with mediump the sample position can be off by about a pixel at 1920 wide,
+// which leaves small text jagged.
+precision highp float;
 uniform samplerExternalOES tex;
 uniform mat4 texMatrix;
 uniform vec2 feather;
